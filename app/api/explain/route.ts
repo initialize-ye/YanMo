@@ -15,7 +15,7 @@ const WINDOW_MS = 60 * 60 * 1000;
 export async function POST(request: Request) {
   try {
     const user = await requireUser(request);
-    enforceRateLimit(`explain:${user.id}`, LIMIT_PER_HOUR, WINDOW_MS);
+    enforceRateLimit(`explain:${user.id}`, LIMIT_PER_HOUR, WINDOW_MS, "追问");
     const body = await readJsonBody(request);
     const parsed = parseExplainBody(body);
     const ai = requireAi(request);

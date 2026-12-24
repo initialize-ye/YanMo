@@ -2,12 +2,16 @@ import { randomBytes, randomUUID, scrypt, timingSafeEqual, createHash } from "no
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { GradeResult, UserProfile } from "@/lib/types";
-import { DEFAULT_PROFILE, MAX_REPORTS } from "@/lib/constants";
+import type { GradeResult, ReportSummary, UserProfile } from "../types";
+import { DEFAULT_PROFILE, MAX_REPORTS } from "../constants";
+import { resolveDataDir } from "../data-dir";
+import { toReportSummary } from "./report";
 
 const scryptAsync = promisify(scrypt);
 
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 天
+/** 单账号最多保留的登录设备数，超出时挤掉最久未活跃的会话。 */
+const MAX_SESSIONS_PER_USER = 10;
 
 export interface UserRecord {
   id: string;
@@ -38,7 +42,7 @@ export interface SessionView {
 }
 
 function dataDir(): string {
-  return process.env.YANMO_DATA_DIR || path.join(process.cwd(), "data");
+  return resolveDataDir();
 }
 
 const USERS_FILE = () => path.join(dataDir(), "users.json");
@@ -51,38 +55,104 @@ const queues = new Map<string, Promise<unknown>>();
 function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
   const prev = queues.get(key) ?? Promise.resolve();
   const next = prev.then(task, task);
-  queues.set(
-    key,
-    next.catch(() => undefined)
-  );
+  const guarded = next.catch(() => undefined);
+  queues.set(key, guarded);
+  void guarded.then(() => {
+    if (queues.get(key) === guarded) queues.delete(key);
+  });
   return next;
 }
 
+function isNotFound(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+}
+
+async function readJsonFile<T>(file: string): Promise<T | null> {
+  try {
+    return JSON.parse(await fs.promises.readFile(file, "utf8")) as T;
+  } catch (error) {
+    if (isNotFound(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * 读 JSON：只有「文件不存在」才用 fallback。
+ * 其他失败（权限、IO、JSON 损坏）必须抛出去——把读失败当成空库再写回，会把整份数据抹掉。
+ * 主文件读不了时退到 .bak（写前留的上一版），保证服务仍可用。
+ */
 async function readJson<T>(file: string, fallback: T): Promise<T> {
   try {
-    const raw = await fs.promises.readFile(file, "utf8");
-    return JSON.parse(raw) as T;
-  } catch {
+    const value = await readJsonFile<T>(file);
+    return value === null ? fallback : value;
+  } catch (error) {
+    const backup = await readJsonFile<T>(`${file}.bak`).catch(() => null);
+    if (backup !== null) {
+      console.error(`[store] 读取 ${file} 失败，已回退到 ${file}.bak`, error);
+      return backup;
+    }
+    throw error;
+  }
+}
+
+/**
+ * 每次请求都要读 users.json / sessions.json，按 stat 结果缓存解析结果：
+ * 单实例下省掉重复的整文件读取与 JSON.parse，文件被外部（CLI 脚本）原子替换后 ino/mtime 变化会自动失效。
+ * 缓存返回的是同一份对象引用，调用方只能读或整体替换，禁止就地修改。
+ */
+interface CacheEntry {
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  value: unknown;
+}
+const jsonCache = new Map<string, CacheEntry>();
+
+async function readJsonCached<T>(file: string, fallback: T): Promise<T> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(file);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+    jsonCache.delete(file);
     return fallback;
   }
+  const hit = jsonCache.get(file);
+  if (hit && hit.ino === stat.ino && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+    return hit.value as T;
+  }
+  const value = await readJson<T>(file, fallback);
+  jsonCache.set(file, { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, value });
+  return value;
 }
 
 async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${randomUUID()}.tmp`;
   await fs.promises.writeFile(tmp, JSON.stringify(value), "utf8");
+  try {
+    await fs.promises.copyFile(file, `${file}.bak`);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
   await fs.promises.rename(tmp, file);
+  jsonCache.delete(file);
+}
+
+async function removeFile(file: string): Promise<void> {
+  await fs.promises.rm(file, { force: true });
+  await fs.promises.rm(`${file}.bak`, { force: true });
 }
 
 // ---- 用户 ----
 export async function findUserByEmail(email: string): Promise<UserRecord | null> {
-  const users = await readJson<UserRecord[]>(USERS_FILE(), []);
+  const users = await readJsonCached<UserRecord[]>(USERS_FILE(), []);
   const lower = email.trim().toLowerCase();
   return users.find((user) => user.emailLower === lower) ?? null;
 }
 
 export async function findUserById(id: string): Promise<UserRecord | null> {
-  const users = await readJson<UserRecord[]>(USERS_FILE(), []);
+  const users = await readJsonCached<UserRecord[]>(USERS_FILE(), []);
   return users.find((user) => user.id === id) ?? null;
 }
 
@@ -108,8 +178,7 @@ export async function createUser(email: string, password: string): Promise<UserR
       salt,
       createdAt: new Date().toISOString()
     };
-    users.push(user);
-    await writeJsonAtomic(USERS_FILE(), users);
+    await writeJsonAtomic(USERS_FILE(), [...users, user]);
     return user;
   });
 }
@@ -132,7 +201,16 @@ export async function createSession(userId: string, userAgent?: string): Promise
     const sessions = await readJson<SessionRecord[]>(SESSIONS_FILE(), []);
     const now = Date.now();
     const alive = sessions.filter((s) => new Date(s.expiresAt).getTime() > now);
-    alive.push({
+    const mine = alive
+      .filter((s) => s.userId === userId)
+      .sort(
+        (a, b) =>
+          new Date(b.lastSeenAt ?? b.createdAt).getTime() -
+          new Date(a.lastSeenAt ?? a.createdAt).getTime()
+      );
+    const overflow = new Set(mine.slice(MAX_SESSIONS_PER_USER - 1).map((s) => s.tokenHash));
+    const kept = alive.filter((s) => !overflow.has(s.tokenHash));
+    kept.push({
       tokenHash: sha256(token),
       userId,
       createdAt: new Date(now).toISOString(),
@@ -140,7 +218,7 @@ export async function createSession(userId: string, userAgent?: string): Promise
       lastSeenAt: new Date(now).toISOString(),
       ...(userAgent ? { userAgent: userAgent.slice(0, 200) } : {})
     });
-    await writeJsonAtomic(SESSIONS_FILE(), alive);
+    await writeJsonAtomic(SESSIONS_FILE(), kept);
     return token;
   });
 }
@@ -152,7 +230,7 @@ function sessionId(tokenHash: string): string {
 
 export async function getSessionUser(token: string): Promise<UserRecord | null> {
   if (!token) return null;
-  const sessions = await readJson<SessionRecord[]>(SESSIONS_FILE(), []);
+  const sessions = await readJsonCached<SessionRecord[]>(SESSIONS_FILE(), []);
   const tokenHash = sha256(token);
   const record = sessions.find((s) => s.tokenHash === tokenHash);
   if (!record) return null;
@@ -172,6 +250,11 @@ function touchSession(tokenHash: string): void {
   const now = Date.now();
   const previous = lastTouch.get(tokenHash) ?? 0;
   if (now - previous < TOUCH_INTERVAL_MS) return;
+  if (lastTouch.size > 5000) {
+    for (const [key, seen] of lastTouch) {
+      if (now - seen >= TOUCH_INTERVAL_MS) lastTouch.delete(key);
+    }
+  }
   lastTouch.set(tokenHash, now);
   void serialize("sessions", async () => {
     const sessions = await readJson<SessionRecord[]>(SESSIONS_FILE(), []);
@@ -263,13 +346,10 @@ export async function updatePassword(userId: string, newPassword: string): Promi
 /** 注销账号：级联删除该用户的报告、资料、会话与账号本身。 */
 export async function deleteUser(userId: string): Promise<void> {
   await revokeAllSessions(userId);
-  for (const file of [reportsFile(userId), profileFile(userId)]) {
-    try {
-      await fs.promises.rm(file, { force: true });
-    } catch {
-      // 文件不存在时忽略
-    }
-  }
+  await fs.promises.rm(userReportsDir(userId), { recursive: true, force: true });
+  await removeFile(legacyReportsFile(userId));
+  await removeFile(`${legacyReportsFile(userId)}.migrated`);
+  await removeFile(profileFile(userId));
   await serialize("users", async () => {
     const users = await readJson<UserRecord[]>(USERS_FILE(), []);
     await writeJsonAtomic(
@@ -306,46 +386,151 @@ export async function destroySession(token: string): Promise<void> {
 }
 
 // ---- 报告 ----
-function reportsFile(userId: string): string {
+// 每篇报告一个文件 + 一份轻量索引：列表页只读索引，详情只读单篇，
+// 不再每次请求把整份档案（最多 100 篇）读进内存。
+function legacyReportsFile(userId: string): string {
   return path.join(REPORTS_DIR(), `${userId}.json`);
 }
 
+function userReportsDir(userId: string): string {
+  return path.join(REPORTS_DIR(), userId);
+}
+
+function reportIndexFile(userId: string): string {
+  return path.join(userReportsDir(userId), "index.json");
+}
+
+function reportFile(userId: string, id: string): string {
+  // id 来自客户端，不能直接拼进路径；用哈希做文件名既确定又安全。
+  return path.join(userReportsDir(userId), `${sha256(id)}.json`);
+}
+
+function sortSummaries(list: ReportSummary[]): ReportSummary[] {
+  return [...list].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
+
+async function readIndex(userId: string): Promise<ReportSummary[]> {
+  const index = await readJson<ReportSummary[]>(reportIndexFile(userId), []);
+  if (!Array.isArray(index)) return [];
+  return index.filter(
+    (item) => item && typeof item.id === "string" && typeof item.createdAt === "string"
+  );
+}
+
+/** 旧版「每用户一个 JSON」的档案：首次访问时拆成单篇文件 + 索引，原文件改名留底。 */
+async function migrateLegacyReports(userId: string): Promise<void> {
+  const legacy = legacyReportsFile(userId);
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(legacy, "utf8");
+  } catch (error) {
+    if (isNotFound(error)) return;
+    throw error;
+  }
+
+  let reports: GradeResult[] = [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      reports = parsed.filter(
+        (item): item is GradeResult =>
+          Boolean(item) &&
+          typeof item.id === "string" &&
+          Boolean(item.score) &&
+          Boolean(item.meta)
+      );
+    }
+  } catch (error) {
+    console.error(`[store] 旧档案 ${legacy} 解析失败，已跳过迁移（文件保留）`, error);
+    return;
+  }
+
+  for (const report of reports) {
+    await writeJsonAtomic(reportFile(userId, report.id), report);
+  }
+  await writeJsonAtomic(
+    reportIndexFile(userId),
+    sortSummaries(reports.map(toReportSummary)).slice(0, MAX_REPORTS)
+  );
+  await fs.promises.rename(legacy, `${legacy}.migrated`);
+}
+
+async function ensureMigrated(userId: string): Promise<void> {
+  try {
+    await fs.promises.access(legacyReportsFile(userId));
+  } catch {
+    return;
+  }
+  await serialize(`reports:${userId}`, () => migrateLegacyReports(userId));
+}
+
+async function readReportFile(userId: string, id: string): Promise<GradeResult | null> {
+  const report = await readJson<GradeResult | null>(reportFile(userId, id), null);
+  if (!report || report.id !== id) return null;
+  return report;
+}
+
+/** 列表页投影：直接读索引，不触碰正文文件。 */
+export async function listReportSummaries(userId: string): Promise<ReportSummary[]> {
+  await ensureMigrated(userId);
+  return readIndex(userId);
+}
+
+/** 完整报告（导出用）：按索引逐篇读取。 */
 export async function listReports(userId: string): Promise<GradeResult[]> {
-  const reports = await readJson<GradeResult[]>(reportsFile(userId), []);
-  if (!Array.isArray(reports)) return [];
-  return reports
-    .filter((item) => item && typeof item.id === "string" && item.score && item.meta)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  await ensureMigrated(userId);
+  const index = await readIndex(userId);
+  const reports = await Promise.all(index.map((item) => readReportFile(userId, item.id)));
+  return reports.filter((item): item is GradeResult => Boolean(item));
 }
 
 export async function getReport(userId: string, id: string): Promise<GradeResult | null> {
-  return (await listReports(userId)).find((report) => report.id === id) ?? null;
+  if (!id) return null;
+  await ensureMigrated(userId);
+  return readReportFile(userId, id);
 }
 
 /** 新建或覆盖一篇报告（按 id）。返回是否成功保存。 */
 export async function upsertReport(userId: string, report: GradeResult): Promise<boolean> {
   if (!report || typeof report.id !== "string") return false;
+  await ensureMigrated(userId);
   return serialize(`reports:${userId}`, async () => {
-    const reports = await listReports(userId);
-    const next = [report, ...reports.filter((item) => item.id !== report.id)].slice(0, MAX_REPORTS);
-    await writeJsonAtomic(reportsFile(userId), next);
+    const index = await readIndex(userId);
+    const next = sortSummaries([
+      toReportSummary(report),
+      ...index.filter((item) => item.id !== report.id)
+    ]).slice(0, MAX_REPORTS);
+    await writeJsonAtomic(reportFile(userId, report.id), report);
+    // 先落索引再删被挤出上限的文件：中途崩溃只会留下孤儿文件，不会留下指向空文件的索引项。
+    await writeJsonAtomic(reportIndexFile(userId), next);
+    const kept = new Set(next.map((item) => item.id));
+    for (const item of index) {
+      if (!kept.has(item.id)) await removeFile(reportFile(userId, item.id));
+    }
     return true;
   });
 }
 
 export async function deleteReport(userId: string, id: string): Promise<void> {
+  await ensureMigrated(userId);
   await serialize(`reports:${userId}`, async () => {
-    const reports = await listReports(userId);
+    const index = await readIndex(userId);
     await writeJsonAtomic(
-      reportsFile(userId),
-      reports.filter((item) => item.id !== id)
+      reportIndexFile(userId),
+      index.filter((item) => item.id !== id)
     );
+    await removeFile(reportFile(userId, id));
   });
 }
 
 export async function clearReports(userId: string): Promise<void> {
   await serialize(`reports:${userId}`, async () => {
-    await writeJsonAtomic(reportsFile(userId), []);
+    await fs.promises.rm(userReportsDir(userId), { recursive: true, force: true });
+    await removeFile(legacyReportsFile(userId));
+    await removeFile(`${legacyReportsFile(userId)}.migrated`);
+    await writeJsonAtomic(reportIndexFile(userId), []);
   });
 }
 
@@ -354,9 +539,10 @@ export async function mergeReports(
   userId: string,
   incoming: GradeResult[]
 ): Promise<{ added: number; dropped: number; droppedExisting: number }> {
+  await ensureMigrated(userId);
   return serialize(`reports:${userId}`, async () => {
-    const existing = await listReports(userId);
-    const existingIds = new Set(existing.map((report) => report.id));
+    const index = await readIndex(userId);
+    const existingIds = new Set(index.map((item) => item.id));
     const seen = new Set<string>();
     const unique = incoming.filter((report) => {
       if (!report || typeof report.id !== "string") return false;
@@ -364,17 +550,22 @@ export async function mergeReports(
       seen.add(report.id);
       return true;
     });
-    const merged = [...existing, ...unique].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
+
+    for (const report of unique) {
+      await writeJsonAtomic(reportFile(userId, report.id), report);
+    }
+    const merged = sortSummaries([...index, ...unique.map(toReportSummary)]);
     const kept = merged.slice(0, MAX_REPORTS);
-    const keptIds = new Set(kept.map((report) => report.id));
+    const keptIds = new Set(kept.map((item) => item.id));
     const added = unique.filter((report) => keptIds.has(report.id)).length;
-    await writeJsonAtomic(reportsFile(userId), kept);
+    await writeJsonAtomic(reportIndexFile(userId), kept);
+    for (const item of merged) {
+      if (!keptIds.has(item.id)) await removeFile(reportFile(userId, item.id));
+    }
     return {
       added,
       dropped: unique.length - added,
-      droppedExisting: existing.filter((report) => !keptIds.has(report.id)).length
+      droppedExisting: index.filter((item) => !keptIds.has(item.id)).length
     };
   });
 }

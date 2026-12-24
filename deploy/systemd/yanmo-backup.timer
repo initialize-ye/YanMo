@@ -1,0 +1,13 @@
+# 研墨 AI —— 每日数据备份定时器
+# 开机补跑（Persistent=true），避免机器重启当天漏备份。
+
+[Unit]
+Description=YanMo AI 每日数据备份
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

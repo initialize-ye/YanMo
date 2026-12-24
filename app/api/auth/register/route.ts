@@ -7,8 +7,17 @@ export const dynamic = "force-dynamic";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/** 公开部署时关闭注册，避免任何人注册后消耗服务端 AI Key。 */
+function registrationEnabled(): boolean {
+  const flag = (process.env.YANMO_ALLOW_REGISTER ?? "").trim().toLowerCase();
+  return !["false", "0", "no", "off"].includes(flag);
+}
+
 export async function POST(request: Request) {
   try {
+    if (!registrationEnabled()) {
+      throw new AppError(403, "REGISTER_DISABLED", "当前站点已关闭注册，请联系管理员开通账号。");
+    }
     const body = await readJsonBody(request);
     const record = (body ?? {}) as Record<string, unknown>;
     const email = typeof record.email === "string" ? record.email.trim() : "";

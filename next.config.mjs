@@ -33,6 +33,8 @@ const nextConfig = {
     NEXT_PUBLIC_BUILD_TIME: buildTime
   },
   experimental: {
+    // 启用 instrumentation.ts：服务启动时校验数据目录等配置，配置错误直接启动失败。
+    instrumentationHook: true,
     // 按需引入 lucide 图标，减小客户端包体、加快开发与构建。
     optimizePackageImports: ["lucide-react"]
   }

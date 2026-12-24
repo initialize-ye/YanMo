@@ -64,7 +64,7 @@ sudo cp /srv/yanmo/app/deploy/systemd/yanmo.service /etc/systemd/system/yanmo.se
 sudo systemctl daemon-reload
 sudo systemctl enable --now yanmo
 sudo systemctl status yanmo --no-pager
-curl -s http://127.0.0.1:3000/api/status   # 应返回 JSON
+curl -s http://127.0.0.1:3000/api/version   # 应返回 JSON（/api/status 需要登录态）
 ```
 
 ---
@@ -113,10 +113,12 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ## 五、账号与数据存储
 
-- 用户注册后，密码以 **scrypt 加盐哈希** 存储在 `/srv/yanmo/data/users.json`；会话写入 `data/sessions.json`。
-- 批改报告按用户存于 `data/reports/<userId>.json`，个人设置存于 `data/profiles/<userId>.json`。
+- 用户注册后，密码以 **scrypt 加盐哈希** 存储在 `/srv/yanmo/data/users.json`；会话写入 `data/sessions.json`（单账号最多保留 10 个登录设备）。
+- 批改报告按用户存于 `data/reports/<userId>/`：**每篇一个文件 + 一份 `index.json` 索引**（旧版 `data/reports/<userId>.json` 会在首次访问时自动迁移并改名留底）；个人设置存于 `data/profiles/<userId>.json`。
+- 每次写入都会在同目录留一份 `.bak`，主文件读失败时自动回退，避免把「读不到」当成「空库」再写回去。
 - 目录由 systemd 的 `YANMO_DATA_DIR=/srv/yanmo/data` 指定（见 `deploy/env.example`），并纳入每日备份。
-- 备份脚本 `yanmo-backup` 每日打包整个 `data` 目录，保留 7 份（见第七节）。
+- 备份由 `yanmo-backup.timer` 每日打包整个 `data` 目录，保留 7 份（见第七节）。
+- 数据目录**不能**落在 `.next` 内，否则启动即报错——构建产物会在下次 build 时被清空。
 
 ## 六、运维速查
 
@@ -134,15 +136,46 @@ sudo systemctl restart yanmo
 # 升级（推荐：交给 CI，见第八节）
 bash /srv/yanmo/app/deploy/deploy.sh
 
-# 备份数据目录
-sudo tar czf /srv/yanmo/backup-$(date +%F).tgz -C /srv yanmo/data
+# 手动备份一次
+sudo bash /srv/yanmo/app/deploy/backup.sh
 ```
+
+---
+
+## 七、备份与恢复
+
+账号、会话与全部批改报告都在 `/srv/yanmo/data`，是唯一不可再生的数据。仓库内置每日备份：
+
+```bash
+sudo cp /srv/yanmo/app/deploy/systemd/yanmo-backup.service \
+        /srv/yanmo/app/deploy/systemd/yanmo-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now yanmo-backup.timer
+
+sudo systemctl list-timers yanmo-backup.timer   # 确认下次执行时间
+sudo journalctl -u yanmo-backup.service -n 20   # 查看最近几次备份
+```
+
+- 备份包落在 `/srv/yanmo/backup/yanmo-data-<时间戳>.tgz`，默认保留最近 7 份（`KEEP` 可调）。
+- 脚本先写临时文件并校验能正常列出内容，再改名为正式包，不会留下半个包。
+- 建议把 `/srv/yanmo/backup` 定期同步到对象存储或另一台机器，否则磁盘坏掉时备份一起没了。
+
+**恢复演练（建议上线后做一次）**：
+
+```bash
+sudo systemctl stop yanmo
+sudo tar xzf /srv/yanmo/backup/yanmo-data-20261224-033000.tgz -C /srv/yanmo
+sudo chown -R yanmo:yanmo /srv/yanmo/data
+sudo systemctl start yanmo
+```
+
+> 备份与恢复期间不要跑部署脚本。
 
 ---
 
 ## 八、自动部署（推 main 即上线）
 
-仓库内置 `.github/workflows/deploy.yml`：向 `main` 推送后，GitHub Actions 通过 SSH 登录服务器执行 `deploy/deploy.sh`（拉代码 → `npm ci` → `npm run build` → `prepare:standalone` → 重启 → 校验 `/api/version` 的 commit）。
+仓库内置 `.github/workflows/deploy.yml`：向 `main` 推送后，先跑 `ci` 任务（`typecheck` / `lint` / `test:unit`），通过后 GitHub Actions 再通过 SSH 登录服务器执行 `deploy/deploy.sh`（拉代码 → 按需 `npm ci` → `npm run build` → `prepare:standalone` → 重启 → 健康检查 `/api/version`，失败自动回滚到上一个提交）。
 
 ### 8.1 服务器一次性准备
 
@@ -153,8 +186,9 @@ ssh-keygen -t ed25519 -C "yanmo-deploy" -f ~/.ssh/yanmo_deploy -N ""
 # 把公钥写入服务器的部署用户 authorized_keys
 cat ~/.ssh/yanmo_deploy.pub | ssh 部署用户@服务器 'mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys'
 
-# 2) 允许部署用户免密重启服务（否则 CI 里的 sudo 会卡住）
-echo 'yanmo ALL=(ALL) NOPASSWD: /bin/systemctl restart yanmo, /bin/systemctl status yanmo' \
+# 2) 允许部署用户免密操作服务（否则 CI 里的 sudo 会卡住）
+#    部署用户用 root 时可跳过这一步；用 yanmo 时必须放行下面三条。
+echo 'yanmo ALL=(ALL) NOPASSWD: /bin/systemctl restart yanmo, /bin/systemctl is-active yanmo, /bin/systemctl status yanmo' \
   | sudo tee /etc/sudoers.d/yanmo-deploy
 sudo chmod 440 /etc/sudoers.d/yanmo-deploy
 
@@ -197,7 +231,7 @@ curl https://你的域名/api/version     # commit 应为最新提交
           APP_DIR: /srv/yanmo/app
 ```
 
-这样 runner 在服务器本地拉取并构建，不需要开放 SSH 给 GitHub。
+这样 runner 在服务器本地拉取并构建，不需要开放 SSH 给 GitHub。保留 `ci` 任务不变，只把 `deploy` 换成上面的自托管步骤。
 
 ---
 
@@ -205,8 +239,9 @@ curl https://你的域名/api/version     # commit 应为最新提交
 
 - [ ] `node -v` 为 v22；`sudo ufw status` 仅 22/80/443；`swapon --show` 有 2G
 - [ ] `curl https://你的域名/` 返回首页 HTML
-- [ ] `curl https://你的域名/api/status` 返回 `{"serverConfigured":true,...}`
+- [ ] 登录后访问 `/api/status` 返回 `{"serverConfigured":true,...}`（未登录应返回 401）
 - [ ] `curl https://你的域名/api/version` 的 `commit` 与 `git rev-parse --short HEAD` 一致
 - [ ] 推送 main 后 GitHub Actions 的 Deploy 工作流通过（若启用自动部署）
 - [ ] 不带 Key 在网页批改一篇成功（走服务端 Key）
-- [ ] 压测 `/api/grade` 超过限额返回 429
+- [ ] 压测 `/api/grade` 超过限额返回 429（Nginx 限流与应用层按用户限流都会返回 429）
+- [ ] `sudo systemctl list-timers yanmo-backup.timer` 能看到每日备份任务

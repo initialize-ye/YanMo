@@ -1,0 +1,14 @@
+# 研墨 AI —— 数据备份任务（由 yanmo-backup.timer 触发）
+# 安装：
+#   sudo cp deploy/systemd/yanmo-backup.service deploy/systemd/yanmo-backup.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now yanmo-backup.timer
+
+[Unit]
+Description=YanMo AI 数据备份
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/bin/bash /srv/yanmo/app/deploy/backup.sh

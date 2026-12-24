@@ -116,7 +116,9 @@ AI_TEXT_MODEL=qwen-plus
 
 - 浏览器配置会通过请求头把 Key 发送到 `/api/ocr`、`/api/topic`、`/api/grade`，再由服务端转发给服务商。
 - 服务端只接受 `https` 公网地址；`http` 仅允许 localhost，便于接入本地 Ollama 等兼容服务。
-- `/api/ocr`、`/api/topic`、`/api/grade`、`/api/ai/test` 都要求登录：使用服务端 `AI_API_KEY` 时，登录是防止额度被匿名消耗的应用层防线。
+- 接口地址不能指向内网或云元数据地址（防 SSRF）；确需接入内网网关时设置 `YANMO_ALLOW_PRIVATE_AI_HOST=true`。
+- `/api/ocr`、`/api/topic`、`/api/grade`、`/api/ai/test` 都要求登录，并按用户限流（批改 20 次/小时、识别与题目识别 30 次/小时、追问 20 次/小时）：使用服务端 `AI_API_KEY` 时，登录与限流是防止额度被消耗的应用层防线。
+- 公开部署建议设置 `YANMO_ALLOW_REGISTER=false` 关闭注册，只给自己或少量用户开账号；需要时临时打开注册即可。
 - 公开部署时仍建议在 Nginx 层对 `/api/` 做限流与域名白名单，模板见 `deploy/nginx/yanmo.conf`。
 
 ## 写作档案备份
@@ -172,8 +174,10 @@ app/
   api/ocr|topic|grade     手写识别（支持多页）、题目识别、批改（均需登录）
   api/explain             批注追问（按用户限流）
   api/ai/test             连接测试
+  api/status              服务端 AI 配置状态（需登录）
   api/version             版本与构建标识（version / commit / builtAt）
   middleware.ts           未登录访问受保护页面时跳转 /login
+instrumentation.ts        启动自检（数据目录等配置错误时直接退出）
   grade/page.tsx          批改流程（多页照片、可取消）
   report/[id]/page.tsx    报告页（追问 / 掌握 / 标签）
   mistakes/page.tsx       错题本（掌握状态筛选）
@@ -181,7 +185,8 @@ app/
   settings/page.tsx       AI 与个人设置
   manifest.ts             PWA manifest
 lib/
-  server/store.ts         用户/会话/报告/资料的服务器端存储（文件型，原子写）
+  data-dir.ts             数据目录解析与校验（存储层与启动自检共用）
+  server/store.ts         用户/会话/报告/资料的服务器端存储（文件型，原子写 + 备份；报告为单篇文件 + 索引）
   server/auth.ts          会话 Cookie、当前用户
   server/report.ts        报告落盘校验 + 列表投影（summary）
   server/validate.ts      请求参数校验
@@ -232,7 +237,7 @@ npm run prepare:standalone  # 把静态资源复制进 .next/standalone
 
 ```bash
 curl https://你的域名/api/version
-# {"name":"yanmo-ai","version":"0.3.0","commit":"66d3b24","builtAt":"...","env":"production",...}
+# {"name":"yanmo-ai","version":"0.3.0","commit":"66d3b24","builtAt":"...","now":"..."}
 git rev-parse --short HEAD     # 与返回的 commit 一致，即为最新代码构建
 ```
 
@@ -276,7 +281,8 @@ YANMO_DATA_DIR=./data node scripts/reset-password.mjs someone@example.com 'NewPa
 ## 部署提示
 
 - 生产环境可用服务端 `AI_API_KEY` 统一代理，或让用户自带 Key（存本机）。
-- `/api/ocr`、`/api/topic`、`/api/grade` 的 `maxDuration = 120`，请在反向代理放宽超时与请求体大小（照片 base64 约 12MB）。
+- `/api/ocr`、`/api/topic`、`/api/grade` 的 `maxDuration = 120`，请在反向代理放宽超时与请求体大小（照片 base64 约 12MB，Nginx 模板已放到 20m）。
+- 账号与报告都在 `YANMO_DATA_DIR`，务必配置每日备份（`deploy/backup.sh` + `yanmo-backup.timer`）并演练一次恢复。
 - Nginx 对 `/api/` 与 `/api/auth/*` 做限流，防刷与防爆破；模板见 `deploy/nginx/yanmo.conf`。
 - 完整自建方案（Ubuntu + Nginx + HTTPS + systemd + 账号数据存储）见 **[deploy/README.md](deploy/README.md)**。
 

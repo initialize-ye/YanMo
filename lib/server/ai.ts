@@ -6,6 +6,9 @@ import { normalizeGrade } from "./normalize";
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const DEFAULT_MODEL = "gpt-4o-mini";
 const MAX_TIMEOUT = 120_000;
+const RETRY_DELAY_MS = 900;
+/** 剩余预算低于这个值就不再重试：等下去也跑不完一次请求。 */
+const MIN_ATTEMPT_MS = 15_000;
 
 export interface ResolvedAi {
   apiKey: string;
@@ -32,6 +35,45 @@ export function serverAiInfo(): { configured: boolean; model: string | null } {
   };
 }
 
+function bareHost(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = bareHost(hostname);
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host.endsWith(".localhost");
+}
+
+/**
+ * 是否指向本机/内网/云元数据地址。接口地址来自浏览器请求头，
+ * 不拦住的话登录用户可以借服务端去探测内网服务（SSRF）。
+ */
+function isPrivateHost(hostname: string): boolean {
+  const host = bareHost(hostname);
+  if (isLoopbackHost(host)) return true;
+  if (host === "metadata" || host === "metadata.google.internal") return true;
+
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+
+  if (host.includes(":")) {
+    if (host === "::") return true;
+    if (host.startsWith("::ffff:")) return isPrivateHost(host.slice(7));
+    if (host.startsWith("fc") || host.startsWith("fd")) return true;
+    if (/^fe[89ab]/.test(host)) return true;
+  }
+  return false;
+}
+
 function normalizeBaseUrl(raw: string): string {
   let url: URL;
   try {
@@ -42,9 +84,19 @@ function normalizeBaseUrl(raw: string): string {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new AppError(400, "BAD_CONFIG", "AI 接口地址必须是 http(s) URL。");
   }
-  const isLocal = ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  const isLocal = isLoopbackHost(url.hostname);
   if (url.protocol === "http:" && !isLocal) {
     throw new AppError(400, "BAD_CONFIG", "公网接口必须使用 HTTPS，本机服务可使用 HTTP。");
+  }
+  const allowPrivate = ["1", "true", "yes"].includes(
+    (process.env.YANMO_ALLOW_PRIVATE_AI_HOST ?? "").trim().toLowerCase()
+  );
+  if (!isLocal && !allowPrivate && isPrivateHost(url.hostname)) {
+    throw new AppError(
+      400,
+      "BAD_CONFIG",
+      "接口地址不能指向内网地址；如确需接入内网网关，请设置 YANMO_ALLOW_PRIVATE_AI_HOST=true。"
+    );
   }
   let pathname = url.pathname.replace(/\/+$/, "");
   pathname = pathname.replace(/\/chat\/completions$/, "");
@@ -154,8 +206,16 @@ function mapHttpError(status: number, detail: string): AppError {
 
 export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<string> {
   const useJson = options.json !== false && process.env.AI_JSON_MODE !== "false";
+  // 总预算覆盖「首次尝试 + 重试」：重试只在剩余时间还够跑一次时才发生，
+  // 否则前端与 Nginx 早已超时，服务端却还在继续消耗额度。
+  const budgetMs = options.timeoutMs ?? MAX_TIMEOUT;
+  const startedAt = Date.now();
+  const remainingMs = () => budgetMs - (Date.now() - startedAt);
 
-  const once = async (jsonMode: boolean): Promise<string> => {
+  const once = async (jsonMode: boolean, timeoutMs: number): Promise<string> => {
+    if (timeoutMs <= 0) {
+      throw new AppError(504, "AI_TIMEOUT", "AI 处理超时，请重试或换用响应更快的模型。");
+    }
     const endpoint = `${ai.baseUrl}/chat/completions`;
     const payload: Record<string, unknown> = {
       model: options.model,
@@ -171,7 +231,7 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
 
     let response: Response;
     const controller = new AbortController();
-    const timeoutTimer = setTimeout(() => controller.abort(), options.timeoutMs ?? MAX_TIMEOUT);
+    const timeoutTimer = setTimeout(() => controller.abort(), timeoutMs);
     const external = options.signal;
     const onExternalAbort = () => controller.abort();
     if (external) {
@@ -284,14 +344,16 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
 
   const withRetry = async (jsonMode: boolean): Promise<string> => {
     try {
-      return await once(jsonMode);
+      return await once(jsonMode, remainingMs());
     } catch (error) {
       const retryable =
         error instanceof AppError &&
         (error.code === "AI_UPSTREAM" || error.code === "AI_NETWORK");
       if (!retryable) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 900));
-      return once(jsonMode);
+      const left = remainingMs() - RETRY_DELAY_MS;
+      if (left < MIN_ATTEMPT_MS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      return once(jsonMode, left);
     }
   };
 
@@ -303,7 +365,7 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
       error instanceof AppError &&
       error.status === 400 &&
       /response_format|json_object|json mode/i.test(detail);
-    if (useJson && unsupportedJsonMode) {
+    if (useJson && unsupportedJsonMode && remainingMs() >= MIN_ATTEMPT_MS) {
       return withRetry(false);
     }
     throw error;

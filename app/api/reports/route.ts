@@ -1,7 +1,13 @@
 import { AppError, errorResponse, readJsonBody } from "@/lib/server/errors";
 import { requireUser } from "@/lib/server/auth";
-import { parseReport, toReportSummary } from "@/lib/server/report";
-import { clearReports, deleteReport, listReports, upsertReport } from "@/lib/server/store";
+import { parseReport } from "@/lib/server/report";
+import {
+  clearReports,
+  deleteReport,
+  listReportSummaries,
+  listReports,
+  upsertReport
+} from "@/lib/server/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,11 +16,10 @@ export async function GET(request: Request) {
   try {
     const user = await requireUser(request);
     const view = new URL(request.url).searchParams.get("view");
-    const reports = await listReports(user.id);
     if (view === "full") {
-      return Response.json({ reports });
+      return Response.json({ reports: await listReports(user.id) });
     }
-    return Response.json({ reports: reports.map(toReportSummary) });
+    return Response.json({ reports: await listReportSummaries(user.id) });
   } catch (error) {
     return errorResponse(error);
   }

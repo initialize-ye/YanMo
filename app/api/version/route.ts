@@ -30,8 +30,6 @@ export async function GET() {
       version,
       commit: process.env.NEXT_PUBLIC_BUILD_COMMIT ?? "unknown",
       builtAt: process.env.NEXT_PUBLIC_BUILD_TIME ?? null,
-      node: process.version,
-      env: process.env.NODE_ENV ?? "unknown",
       now: new Date().toISOString()
     },
     {
