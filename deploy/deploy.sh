@@ -36,7 +36,14 @@ as_user "git reset --hard origin/$BRANCH"
 NEW="$(as_user "git rev-parse HEAD")"
 echo "new=$NEW"
 
-if [ "$PREV" = "$NEW" ] && $SUDO systemctl is-active --quiet yanmo; then
+healthy() {
+  curl -fsS --max-time 4 http://127.0.0.1:3000/api/version 2>/dev/null |
+    node -e 'try { const v=JSON.parse(require("fs").readFileSync(0,"utf8"));
+      if (v.name!=="yanmo-ai" || !/^[0-9a-f]{7,40}$/.test(v.commit) || !process.argv[1].startsWith(v.commit)) process.exit(1);
+    } catch { process.exit(1); }' "$1"
+}
+
+if [ "$PREV" = "$NEW" ] && $SUDO systemctl is-active --quiet yanmo && healthy "$NEW"; then
   echo "==> 代码无变化且服务正常，跳过重建"
   exit 0
 fi
@@ -53,34 +60,58 @@ else
   echo "    lock 未变，跳过 npm ci"
 fi
 
-echo "==> [4/7] 构建 Next（standalone）"
-as_user "NODE_OPTIONS=--max-old-space-size=2560 npm run build && npm run prepare:standalone"
+echo "==> [4/7] 在隔离目录构建，保留正在使用的文件"
+STAGE="$(as_user 'mktemp -d .release-XXXXXXXXXX')"
+[[ "$STAGE" =~ ^\.release-[A-Za-z0-9]{10}$ ]] || exit 1
+cleanup() {
+  # 只清理本轮临时目录。切换中断时保留旧构建。
+  if [ ! -e "$APP_DIR/$STAGE/previous" ]; then
+    as_user "rm -rf -- '$STAGE'"
+  fi
+}
+trap cleanup EXIT
+as_user "set -eo pipefail
+  git archive HEAD | tar -x -C '$STAGE'
+  cp -a --reflink=auto node_modules '$STAGE/'
+  cd '$STAGE'
+  BUILD_COMMIT='${NEW:0:7}' NODE_OPTIONS=--max-old-space-size=2560 npm run build
+  npm run prepare:standalone
+  test -s .next/standalone/server.js
+  test -d .next/standalone/.next/static"
 
-echo "==> [5/7] 重启服务"
-$SUDO systemctl restart yanmo
-
-echo "==> [6/7] 健康检查"
-ok=0
-for i in $(seq 1 30); do
-  if curl -sf -m 3 http://127.0.0.1:3000/api/version >/dev/null 2>&1; then ok=1; break; fi
-  sleep 2
-done
-
-if [ "$ok" = "1" ]; then
-  echo "==> [7/7] 部署成功：$NEW"
-  $SUDO systemctl is-active yanmo
-  exit 0
+echo "==> [5/7] 切换运行目录"
+as_user "test ! -e .next/standalone/data" || { echo "请先迁出服务目录内的数据"; exit 1; }
+if [ -d "$APP_DIR/.next/standalone" ]; then
+  as_user "mv .next/standalone '$STAGE/previous'"
+fi
+if ! as_user "mv '$STAGE/.next/standalone' .next/standalone"; then
+  as_user "mv '$STAGE/previous' .next/standalone"
+  exit 1
 fi
 
-echo "!!! 健康检查失败，开始回滚到 $PREV"
-if [ -n "$PREV" ]; then
-  as_user "git reset --hard $PREV"
-  as_user "NODE_OPTIONS=--max-old-space-size=2560 npm run build && npm run prepare:standalone" || true
-  $SUDO systemctl restart yanmo || true
-  for i in $(seq 1 20); do
-    curl -sf -m 3 http://127.0.0.1:3000/api/version >/dev/null 2>&1 && { echo "已回滚到 $PREV"; exit 1; }
+echo "==> [6/7] 重启并核对运行中的提交"
+if $SUDO systemctl restart yanmo; then
+  for i in $(seq 1 30); do
+    if healthy "$NEW"; then
+      echo "==> [7/7] 部署成功：$NEW"
+      $SUDO systemctl is-active yanmo
+      if [ -d "$APP_DIR/$STAGE/previous" ]; then
+        as_user "mv '$STAGE/previous' '$STAGE/retired'"
+      fi
+      exit 0
+    fi
     sleep 2
   done
 fi
-echo "回滚后仍不健康，请查看 journalctl -u yanmo"
+
+echo "健康检查失败，恢复上一份运行目录"
+if [ -d "$APP_DIR/$STAGE/previous" ]; then
+  as_user "mv .next/standalone '$STAGE/failed' && mv '$STAGE/previous' .next/standalone"
+  $SUDO systemctl restart yanmo
+  for i in $(seq 1 20); do
+    if curl -fsS -m 3 http://127.0.0.1:3000/api/version; then echo "已恢复上一份构建"; exit 1; fi
+    sleep 2
+  done
+fi
+echo "请查看 journalctl -u yanmo"
 exit 1

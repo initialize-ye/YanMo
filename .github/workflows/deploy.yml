@@ -22,6 +22,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - run: bash -n deploy/deploy.sh
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run test:unit
@@ -52,3 +53,27 @@ jobs:
             -o ServerAliveInterval=30 \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
             'bash -se' < deploy/deploy.sh
+      - name: Check public HTTPS from GitHub runner
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          origin = "https://yanmoai.online"
+          failures = 0
+          for path in ["/api/version", "/login", "/api/version"]:
+              try:
+                  with urllib.request.urlopen(origin + path, timeout=12) as response:
+                      if response.geturl() != origin + path or response.status != 200:
+                          raise ValueError("unexpected redirect or response")
+                      if path == "/api/version":
+                          version = json.load(response)
+                          if version.get("commit") != os.environ["GITHUB_SHA"][:7]:
+                              raise ValueError("unexpected deployed version")
+                      elif "研墨" not in response.read().decode():
+                          raise ValueError("unexpected login page")
+                      print(path, "OK")
+              except Exception as error:
+                  failures += 1
+                  print("::warning::Public HTTPS check failed: " + path + " " + type(error).__name__)
+          if failures:
+              raise SystemExit("Deployment finished; public access needs attention")
+          PY
