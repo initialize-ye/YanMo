@@ -29,9 +29,13 @@ jobs:
   deploy:
     name: 部署到服务器
     needs: ci
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run deploy script over SSH
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -47,4 +51,4 @@ jobs:
             -o ConnectTimeout=20 \
             -o ServerAliveInterval=30 \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            'bash /srv/yanmo/app/deploy/deploy.sh'
+            'bash -se' < deploy/deploy.sh
