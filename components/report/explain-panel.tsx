@@ -47,7 +47,9 @@ export function ExplainPanel({ reportId, text, annotation }: Props) {
   const [serverAi, setServerAi] = useState(false);
 
   useEffect(() => {
-    setAiConfig(loadAiConfig());
+    const config = loadAiConfig();
+    setAiConfig(config);
+    if (config?.apiKey) return;
     fetchAiStatus()
       .then((status) => setServerAi(status.serverConfigured))
       .catch(() => undefined);

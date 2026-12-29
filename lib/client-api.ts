@@ -63,7 +63,7 @@ async function post<T>(
       }
     }
     if (!response.ok) {
-      const fallback = payload?.error ?? `本地接口返回 ${response.status}，请稍后重试。`;
+      const fallback = payload?.error ?? `研墨接口返回 ${response.status}，请稍后重试。`;
       const detail = payload?.detail
         ? `（${String(payload.detail).slice(0, 160)}）`
         : !payload && rawText
@@ -76,7 +76,7 @@ async function post<T>(
       );
     }
     if (!payload) {
-      throw new ClientApiError("本地接口返回了无法解析的响应。", "BAD_RESPONSE", response.status);
+      throw new ClientApiError("研墨接口返回了无法解析的响应。", "BAD_RESPONSE", response.status);
     }
     return payload as T;
   } catch (error) {
@@ -89,7 +89,7 @@ async function post<T>(
       throw new ClientApiError("AI 处理超时，请稍后重试或换用更快的模型。", "TIMEOUT", 0);
     }
     throw new ClientApiError(
-      "无法连接本地服务，请确认开发服务器仍在运行。",
+      "连接中断，请检查网络和站点访问状态。若已提交批改，请先查看档案，避免重复消耗额度。",
       "NETWORK",
       0
     );
@@ -99,7 +99,16 @@ async function post<T>(
   }
 }
 
-export async function fetchAiStatus(): Promise<AiStatus> {
+// 批注面板同时挂载时共享请求，完成后立即释放。
+let pendingStatus: Promise<AiStatus> | undefined;
+export function fetchAiStatus(): Promise<AiStatus> {
+  if (!pendingStatus) {
+    pendingStatus = loadStatus().finally(() => { pendingStatus = undefined; });
+  }
+  return pendingStatus;
+}
+
+async function loadStatus(): Promise<AiStatus> {
   try {
     const response = await fetch("/api/status", { cache: "no-store" });
     if (!response.ok) throw new Error("status failed");
