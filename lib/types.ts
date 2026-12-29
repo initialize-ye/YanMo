@@ -169,7 +169,8 @@ export interface AiStatus {
 
 export interface OcrResult {
   text: string;
-  confidence: number;
+  review?: string[];
+  confidence: number | null;
   warnings: string[];
   model?: string;
 }
@@ -178,7 +179,7 @@ export interface TopicImageResult {
   title: string;
   prompt: string;
   kindHint: "essay" | "letter" | "unknown";
-  confidence: number;
+  confidence: number | null;
   warnings: string[];
   model?: string;
 }

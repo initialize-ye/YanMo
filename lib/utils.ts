@@ -161,6 +161,38 @@ export function averagePercent(reports: ScoreSource[]): number {
   return Math.round(sum / reports.length);
 }
 
-export function wordRangeFor(kind: "letter" | "essay"): [number, number] {
+/** 题目给出的区间优先。about 100 words 是近似目标，不是 100 词下限。 */
+export function explicitRange(prompt: string): [number, number] | null {
+  const match = prompt.match(/(?:^|[^\d])(\d{2,3})\s*(?:[-–—~至]|to)\s*(\d{2,3})\s*(?:words?\b|词)/i);
+  if (!match || +match[1] >= +match[2]) return null;
+  return [+match[1], +match[2]];
+}
+
+export function signatureStatus(prompt: string, essay: string): "missing" | "found" | null {
+  if (!/\bli\s*ming\b/i.test(prompt)) return null;
+  // 只核对末尾独立的署名，不把正文或 Dear Li Ming 当作落款。
+  const last = essay.trim().split(/\r?\n/).pop()?.trim() ?? "";
+  return /^(?:(?:yours|sincerely|regards|best wishes|faithfully)[\s,.'-]*(?:sincerely|faithfully|truly)?[\s,.'-]*)?li\s*ming[.,!。]?\s*$/i.test(last)
+    ? "found" : "missing";
+}
+
+export function wordRangeFor(kind: "letter" | "essay", prompt = ""): [number, number] {
+  const range = explicitRange(prompt);
+  if (range) return range;
   return kind === "letter" ? [90, 130] : [150, 220];
+}
+
+/** 只核对明示的百分数。未逐字写出不代表没有概括趋势。 */
+export function comparePercentages(prompt: string, essay: string) {
+  function extract(input: string) {
+    return new Set(Array.from(input.normalize("NFKC").matchAll(
+      /(?:^|[^\d.])(\d+(?:\.\d+)?)\s*(?:%|percent\b|per\s+cent\b)/gi
+    ), match => Number(match[1]) + "%"));
+  }
+  const expected = [...extract(prompt)];
+  const supplied = extract(essay);
+  return {
+    found: expected.filter(value => supplied.has(value)),
+    absent: expected.filter(value => !supplied.has(value))
+  };
 }

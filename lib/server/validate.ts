@@ -140,6 +140,7 @@ export function parseGradeBody(body: unknown): GradeRequestBody {
   if (!body || typeof body !== "object") bad("请求格式不正确。");
   const record = body as Record<string, unknown>;
   const essayText = typeof record.text === "string" ? record.text.trim() : "";
+  if (essayText.includes("[?]")) bad("请先核对并替换正文中的 [?] 标记。");
   if (essayText.length < 40) bad("正文太短，至少需要 40 个字符后再提交批改。");
   if (essayText.length > 6000) bad("正文超过 6000 字符，请拆分为两篇提交。");
 

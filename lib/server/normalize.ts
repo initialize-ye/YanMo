@@ -5,6 +5,7 @@ import {
   maxScoreFor,
   predictedRange
 } from "../constants";
+import { AppError } from "./errors";
 import type {
   Annotation,
   DimensionScore,
@@ -23,7 +24,7 @@ function text(value: unknown, fallback = ""): string {
 }
 
 function numberOr(value: unknown, fallback: number): number {
-  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
@@ -133,57 +134,39 @@ export function normalizeGrade(
     const entry = item as Record<string, unknown>;
     const rawKey = text(entry.key || entry.name).toLowerCase();
     const key = dimensionAlias[rawKey] ?? rawKey;
-    if (!key) return;
-    dimensionMap.set(key, {
-      score: clamp(numberOr(entry.score, 6), 0, 10),
-      comment: text(entry.comment, "—")
-    });
+    const value = numberOr(entry.score, NaN);
+    if (!Object.hasOwn(dimensionAlias, rawKey) || dimensionMap.has(key) ||
+        !Number.isFinite(value) || value < 0 || value > 10) return;
+    dimensionMap.set(key, { score: half(value), comment: text(entry.comment, "—") });
   });
 
-  const totalCandidate = numberOr(scoreRaw.total, NaN);
-  const dimensionAverage =
-    dimensionMap.size > 0
-      ? Array.from(dimensionMap.values()).reduce((sum, item) => sum + item.score, 0) /
-        dimensionMap.size
-      : 6;
-  const total = half(
-    clamp(
-      Number.isFinite(totalCandidate) ? totalCandidate : (dimensionAverage / 10) * maxScore,
-      0,
-      maxScore
-    )
-  );
-
-  const dimensions: DimensionScore[] = DIMENSION_ORDER.map((key) => {
-    const found = dimensionMap.get(key);
-    return {
-      key,
-      name: DIMENSION_NAMES[key],
-      score: Math.round(clamp(found?.score ?? (total / maxScore) * 10, 0, 10) * 10) / 10,
-      comment: found?.comment ?? "—"
-    };
-  });
-
-  let predicted: [number, number] = predictedRange(total, maxScore);
-  if (Array.isArray(scoreRaw.predicted) && scoreRaw.predicted.length >= 2) {
-    const low = numberOr(scoreRaw.predicted[0], predicted[0]);
-    const high = numberOr(scoreRaw.predicted[1], predicted[1]);
-    const normalizedLow = half(clamp(Math.min(low, high), 0, maxScore));
-    const normalizedHigh = half(clamp(Math.max(low, high), 0, maxScore));
-    predicted = [normalizedLow, normalizedHigh];
+  const candidate = numberOr(scoreRaw.total, NaN);
+  if (!Number.isFinite(candidate) || candidate < 0 || candidate > maxScore ||
+      dimensionsRaw.length !== DIMENSION_ORDER.length ||
+      !DIMENSION_ORDER.every(key => dimensionMap.has(key))) {
+    throw new AppError(502, "AI_INVALID_REPORT", "评分缺项、重复或超出范围，请重试。");
   }
+  const total = half(candidate);
+  const dimensions: DimensionScore[] = DIMENSION_ORDER.map(key => ({
+    key, name: DIMENSION_NAMES[key], ...dimensionMap.get(key)!
+  }));
+  const predicted = predictedRange(total, maxScore);
 
+  const used = new Map<string, number>();
+  const original = essay.replace(/\s+/g, " ");
   const annotationsRaw = Array.isArray(source.annotations) ? source.annotations : [];
   const annotations: Annotation[] = annotationsRaw
-    .slice(0, 30)
     .map((item, index) => {
       if (!item || typeof item !== "object") return null;
       const entry = item as Record<string, unknown>;
-      const quote = text(entry.quote ?? entry.original ?? entry.sentence)
-        .replace(/\s+/g, " ")
-        .slice(0, 220);
+      const quote = text(entry.quote ?? entry.original ?? entry.sentence).replace(/\s+/g, " ");
+      if (quote.length > 220) return null;
       const suggestion = text(entry.suggestion ?? entry.correction ?? entry.revised).slice(0, 260);
-      if (!quote || !suggestion) return null;
+      if (!quote || !suggestion || quote === suggestion.replace(/\s+/g, " ")) return null;
+      // 同一引文只允许与实际出现次数相符的批注，避免重复计入错题本。
+      const offset = original.indexOf(quote, used.get(quote) ?? 0);
+      if (offset < 0) return null;
+      used.set(quote, offset + quote.length);
       return {
         id: `a${index + 1}`,
         quote,
@@ -193,7 +176,8 @@ export function normalizeGrade(
         explanation: text(entry.explanation, "建议结合上下文调整这一处表达。").slice(0, 300)
       };
     })
-    .filter((item): item is Annotation => Boolean(item));
+    .filter((item): item is Annotation => Boolean(item))
+    .slice(0, 20);
 
   const rewritesRaw = Array.isArray(source.rewrites) ? source.rewrites : [];
   const rewrites: ParagraphRewrite[] = rewritesRaw

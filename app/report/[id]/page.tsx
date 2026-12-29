@@ -37,6 +37,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import {
   CATEGORY_LABELS,
   IMPACT_LABELS,
+  trainingScore,
   SEVERITY_LABELS,
   examLabel,
   kindLabel,
@@ -47,6 +48,7 @@ import { fetchReport, deleteReportOnServer, patchReport } from "@/lib/user-data"
 import { MAX_TAGS, MAX_TAG_LENGTH } from "@/lib/tags";
 import {
   LANGUAGE_CATEGORIES,
+  comparePercentages,
   cn,
   formatDate,
   formatDateTime,
@@ -353,6 +355,8 @@ export default function ReportPage() {
     });
   };
 
+  const percentages = comparePercentages(meta.topicPrompt ?? "", report.text);
+  const training = trainingScore(score.dimensions, meta.maxScore);
   const copySummary = async () => {
     const lines = [
       `研墨 AI 批改 · ${examLabel(meta.exam)} ${kindLabel(meta.kind)}`,
@@ -360,6 +364,7 @@ export default function ReportPage() {
       `预估得分：${formatScore(score.total)} / ${meta.maxScore}（${score.band}，区间 ${formatScore(
         score.predicted[0]
       )}–${formatScore(score.predicted[1])}）`,
+      ...(training === null ? [] : [`四维训练分（等权）：${formatScore(training)} / ${meta.maxScore}`]),
       languageCount
         ? `语言错误：${languageCount} 处（语法 ${languageCounts.grammar} · 拼写 ${languageCounts.spelling} · 用词 ${languageCounts.vocab}）`
         : "语言错误：未发现明显的语法/拼写/用词问题",
@@ -662,10 +667,18 @@ export default function ReportPage() {
                   {score.band}
                 </span>
                 <span className="text-[13px] text-ink-mute">
-                  区间 {formatScore(score.predicted[0])}–{formatScore(score.predicted[1])}
+                  参考范围 {formatScore(score.predicted[0])}–{formatScore(score.predicted[1])}
                 </span>
               </div>
-              <p className="mt-6 text-[13px] leading-5 text-ink-mute">估分仅供训练参考</p>
+              {training !== null && (
+                <details className="mt-4 border-t border-jade/20 text-[13px] text-ink-soft">
+                  <summary className="cursor-pointer py-3 font-medium text-ink">
+                    四维训练分 {formatScore(training)} / {meta.maxScore}
+                  </summary>
+                  四项各占 25%，按满分换算到半分，方便比较练习表现。上方是模型整体估分，二者可能不同。
+                </details>
+              )}
+              <p className="mt-2 text-[13px] leading-5 text-ink-mute">估分仅供训练参考</p>
             </div>
 
             <div className="px-5 py-7 sm:px-8">
@@ -677,6 +690,14 @@ export default function ReportPage() {
                 )}
               </div>
               <p className="mt-5 text-[17px] leading-8 text-ink">{score.verdict}</p>
+              {meta.kind === "essay" && percentages.found.length + percentages.absent.length >= 2 && (
+                <aside className="mt-4 break-words rounded-xl bg-paper-light p-4 text-sm leading-6 text-ink-soft">
+                  <p className="font-medium text-ink">题干百分数核对</p>
+                  <p>正文已出现：{percentages.found.join("、") || "无"}</p>
+                  <p>未找到相同数值：{percentages.absent.join("、") || "无"}</p>
+                  <p className="mt-1 text-ink-mute">仅核对数字。概括趋势或使用近似值也可能符合题意，此处不扣分。</p>
+                </aside>
+              )}
 
               <div className="mt-6 grid grid-cols-2 gap-4 border-t border-line pt-4 sm:grid-cols-4">
                 {[

@@ -205,7 +205,8 @@ function mapHttpError(status: number, detail: string): AppError {
 }
 
 export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<string> {
-  const useJson = options.json !== false && process.env.AI_JSON_MODE !== "false";
+  const messagesApi = ai.baseUrl === "https://api.modelarts-maas.com/anthropic";
+  const useJson = !messagesApi && options.json !== false && process.env.AI_JSON_MODE !== "false";
   // 总预算覆盖「首次尝试 + 重试」：重试只在剩余时间还够跑一次时才发生，
   // 否则前端与 Nginx 早已超时，服务端却还在继续消耗额度。
   const budgetMs = options.timeoutMs ?? MAX_TIMEOUT;
@@ -216,7 +217,7 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
     if (timeoutMs <= 0) {
       throw new AppError(504, "AI_TIMEOUT", "AI 处理超时，请重试或换用响应更快的模型。");
     }
-    const endpoint = `${ai.baseUrl}/chat/completions`;
+    const endpoint = ai.baseUrl + (messagesApi ? "/v1/messages" : "/chat/completions");
     const payload: Record<string, unknown> = {
       model: options.model,
       messages: options.messages,
@@ -224,6 +225,22 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
       max_tokens: options.maxTokens ?? 4096,
       stream: false
     };
+    if (messagesApi) {
+      payload.system = options.messages.filter(m => m.role === "system").map(m => m.content).join("\n");
+      payload.messages = options.messages.filter(m => m.role !== "system").map(({ role, content }) => ({
+        role,
+        content: typeof content === "string" ? content : content.map(part => {
+          if (part.type === "text") return part;
+          const url = part.image_url.url;
+          const match = /^data:(image\/(?:jpeg|png|webp));base64,/.exec(url);
+          if (!match) throw new AppError(400, "BAD_IMAGE", "请使用本地图片。");
+          return { type: "image", source: {
+            type: "base64", media_type: match[1], data: url.slice(match[0].length)
+          } };
+        })
+      }));
+      if (/^deepseek-v4/i.test(options.model)) payload.thinking = { type: "disabled" };
+    }
     if (jsonMode) payload.response_format = { type: "json_object" };
     if (supportsDeepSeekThinkingToggle(ai)) {
       payload.thinking = { type: "disabled" };
@@ -243,6 +260,7 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          ...(messagesApi ? { "anthropic-version": "2023-06-01" } : {}),
           Authorization: `Bearer ${ai.apiKey}`
         },
         body: JSON.stringify(payload),
@@ -287,6 +305,18 @@ export async function callChat(ai: ResolvedAi, options: ChatOptions): Promise<st
       data = JSON.parse(raw);
     } catch {
       throw new AppError(502, "AI_BAD_RESPONSE", "AI 返回了无法解析的响应。", raw.slice(0, 300));
+    }
+
+    if (messagesApi) {
+      const message = data as { content?: { type: string; text?: string }[]; stop_reason?: string };
+      if (message?.stop_reason === "max_tokens") {
+        throw new AppError(502, "AI_TRUNCATED", "模型输出达到长度上限，请精简输入后重试。");
+      }
+      const answer = Array.isArray(message?.content)
+        ? message.content.filter(block => block.type === "text").map(block => block.text).join("").trim()
+        : "";
+      if (!answer) throw new AppError(502, "AI_EMPTY", "接口没有返回可用的正文。");
+      return answer;
     }
 
     const choice = (
@@ -390,6 +420,11 @@ export function extractJson(content: string): unknown {
   }
 }
 
+function modelConfidence(raw: unknown): number | null {
+  const value = typeof raw === "number" || (typeof raw === "string" && raw.trim()) ? Number(raw) : NaN;
+  return value >= 0 && value <= 100 ? (value > 1 ? value / 100 : value) : null;
+}
+
 export async function ocrEssay(
   ai: ResolvedAi,
   images: string[],
@@ -413,35 +448,60 @@ export async function ocrEssay(
           {
             type: "text",
             text: multi
-              ? `这里有 ${images.length} 张同一篇作文的照片（按上传顺序分页）。请按页顺序转写英文，页与页之间用一个空行分隔。只输出 JSON。`
+              ? `这里有 ${images.length} 张同一篇作文的照片（按上传顺序分页）。返回 pages 数组，每页一个英文字符串，数量与照片完全一致。只输出 JSON。`
               : "请转写这张手写作文图片中的英文。只输出 JSON。"
           }
         ]
       }
     ],
     maxTokens: multi ? 4500 : 2500,
-    temperature: 0.1,
+    temperature: 0,
     signal
   });
 
-  const parsed = extractJson(content) as Record<string, unknown>;
-  const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
-  if (text.length < 20) {
+  const parsed = (extractJson(content) ?? {}) as Record<string, unknown>;
+  let text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+  if (multi || Array.isArray(parsed.pages)) {
+    const pages = parsed.pages;
+    if (!Array.isArray(pages) || pages.length !== images.length ||
+        pages.some(page => typeof page !== "string" || !/[a-z]/i.test(page))) {
+      throw new AppError(422, "OCR_PAGES", "识别页数不符或有空白页，请检查照片顺序与清晰度后重试。");
+    }
+    text = pages.map(page => page.trim()).join("\n\n");
+  }
+  text = text.replace(/\r\n?/g, "\n").replace(/\[\s*[?？]\s*\]/g, "[?]");
+  // 答题纸左上角常有单独印刷的 51./52.。仅处理卷首，保留百分比、小数和正文数字。
+  const prefix = text.match(/^(?:51|52)[.．]\s+(?=[A-Z][a-z])/);
+  if (prefix) text = text.slice(prefix[0].length);
+  if (text.length < 20 || !/[a-z]{2}/i.test(text)) {
     throw new AppError(
       422,
       "OCR_EMPTY",
       "没有识别到足够的英文内容。请确认图片方向正确、字迹清晰，或改用文字稿提交。"
     );
   }
-  const confidenceRaw = Number(parsed.confidence);
-  const confidence = Number.isFinite(confidenceRaw)
-    ? Math.min(1, Math.max(0, confidenceRaw > 1 ? confidenceRaw / 100 : confidenceRaw))
-    : 0.8;
+  const confidence = modelConfidence(parsed.confidence);
   const warnings = Array.isArray(parsed.warnings)
     ? parsed.warnings.filter((item): item is string => typeof item === "string").slice(0, 5)
     : [];
 
-  return { text, confidence, warnings, model: ai.visionModel };
+  if (prefix) warnings.unshift(`已略去开头疑似印刷题号「${prefix[0].trim()}」，若为原文请补回。`);
+
+  // 只为能在正文中唯一定位的片段提供跳转，不擅自修改模型读法。
+  const review = Array.isArray(parsed.review)
+    ? [...new Set(parsed.review.filter((item): item is string => typeof item === "string")
+        .map(item => item.trim())
+        .filter(item => item && item.length <= 80 && !item.includes("[?]") &&
+          text.includes(item) && text.indexOf(item) === text.lastIndexOf(item)))].slice(0, 12)
+    : [];
+  // 手写连笔偶尔被识别为带重音字母。仅做定位提示，保留专名等原始读法。
+  for (const [word] of text.matchAll(/\p{Script=Latin}+/gu)) {
+    if (/[^\x00-\x7F]/.test(word) && review.length < 12 &&
+        text.indexOf(word) === text.lastIndexOf(word) && !review.some(part => part.includes(word))) {
+      review.push(word);
+    }
+  }
+  return { text, confidence, warnings, review, model: ai.visionModel };
 }
 
 export async function extractTopic(
@@ -462,7 +522,7 @@ export async function extractTopic(
       }
     ],
     maxTokens: 2000,
-    temperature: 0.1,
+    temperature: 0,
     signal
   });
 
@@ -488,10 +548,7 @@ export async function extractTopic(
   if (/letter|应用文|书信|通知|告示|notice/.test(kindRaw)) kindHint = "letter";
   else if (/essay|大作文|图画|图表|议论文/.test(kindRaw)) kindHint = "essay";
 
-  const confidenceRaw = Number(parsed.confidence);
-  const confidence = Number.isFinite(confidenceRaw)
-    ? Math.min(1, Math.max(0, confidenceRaw > 1 ? confidenceRaw / 100 : confidenceRaw))
-    : 0.8;
+  const confidence = modelConfidence(parsed.confidence);
   const warnings = Array.isArray(parsed.warnings)
     ? parsed.warnings.filter((item): item is string => typeof item === "string").slice(0, 5)
     : [];
@@ -528,38 +585,11 @@ export async function gradeEssay(
       { role: "user", content: prompt }
     ],
     maxTokens: 8000,
-    temperature: 0.3,
+    temperature: 0,
     signal
   });
 
   const parsed = extractJson(content);
-  const record = parsed as Record<string, unknown>;
-  const scoreRaw =
-    record?.score && typeof record.score === "object"
-      ? (record.score as Record<string, unknown>)
-      : null;
-  const dimensions = scoreRaw?.dimensions;
-  const totalValue = scoreRaw?.total;
-  const totalNumber =
-    typeof totalValue === "number"
-      ? totalValue
-      : typeof totalValue === "string" && totalValue.trim()
-        ? Number(totalValue)
-        : NaN;
-  if (
-    !scoreRaw ||
-    !Number.isFinite(totalNumber) ||
-    !Array.isArray(dimensions) ||
-    dimensions.length < 3
-  ) {
-    throw new AppError(
-      502,
-      "AI_INVALID_REPORT",
-      "AI 返回的评分结构不完整，请重试一次。",
-      content.slice(0, 300)
-    );
-  }
-
   return normalizeGrade(parsed, {
     meta: body.meta,
     text: body.text,

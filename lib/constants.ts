@@ -79,6 +79,19 @@ export function targetOptions(exam: ExamId, kind: EssayKind): number[] {
   return Array.from(new Set(picks));
 }
 
+/** 训练用对照指标，独立于模型的整体估分。历史报告缺项时不推算。 */
+export function trainingScore(
+  dimensions: readonly { key: string; score: number }[] | undefined,
+  maxScore: number
+): number | null {
+  if (!Array.isArray(dimensions) || dimensions.length !== DIMENSION_ORDER.length ||
+      !DIMENSION_ORDER.every(key => dimensions.some(item => item?.key === key)) ||
+      ![10, 15, 20].includes(maxScore) ||
+      dimensions.some(item => !Number.isFinite(item.score) || item.score < 0 || item.score > 10)) return null;
+  const sum = dimensions.reduce((total, item) => total + item.score, 0);
+  return Math.round(sum * maxScore / 20) / 2;
+}
+
 export function bandFor(total: number, max: number): string {
   const ratio = max > 0 ? total / max : 0;
   if (ratio >= 0.9) return "优秀档";

@@ -102,7 +102,7 @@ export interface SelfCheckResult {
 const MISSPELLING_SET = new Set(Object.keys(MISSPELLINGS));
 const INTENSIFIER_SET = new Set(INTENSIFIERS);
 
-export function runSelfCheck(text: string, kind: EssayKind): SelfCheckResult {
+export function runSelfCheck(text: string, kind: EssayKind, prompt = ""): SelfCheckResult {
   const trimmed = text.trim();
   const words = countWords(trimmed);
   const paragraphs = trimmed
@@ -164,6 +164,6 @@ export function runSelfCheck(text: string, kind: EssayKind): SelfCheckResult {
     misspellings,
     repeatedWords,
     intensifiers,
-    wordRange: wordRangeFor(kind)
+    wordRange: wordRangeFor(kind, prompt)
   };
 }

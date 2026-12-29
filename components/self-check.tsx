@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronUp, ListChecks } from "lucide-react";
 import { runSelfCheck } from "@/lib/self-check";
-import { cn } from "@/lib/utils";
+import { cn, signatureStatus } from "@/lib/utils";
 import type { EssayKind } from "@/lib/types";
 
 const CHECKLIST = [
@@ -14,8 +14,8 @@ const CHECKLIST = [
   "段落之间有没有过渡？"
 ];
 
-export function SelfCheck({ text, kind }: { text: string; kind: EssayKind }) {
-  const result = useMemo(() => runSelfCheck(text, kind), [text, kind]);
+export function SelfCheck({ text, kind, prompt = "" }: { text: string; kind: EssayKind; prompt?: string }) {
+  const result = useMemo(() => runSelfCheck(text, kind, prompt), [text, kind, prompt]);
   // 默认收起，避免把提交按钮挤到屏幕外；有明显提示时用户仍能看到入口。
   const [open, setOpen] = useState(false);
   const [checked, setChecked] = useState<boolean[]>(() => CHECKLIST.map(() => false));
@@ -28,7 +28,10 @@ export function SelfCheck({ text, kind }: { text: string; kind: EssayKind }) {
     } else if (result.words > max) {
       list.push(`全文 ${result.words} 词，超过建议的 ${min}–${max} 词，注意不要写散。`);
     }
-    if (result.paragraphs === 1) {
+    if (kind === "letter" && signatureStatus(prompt, text) === "missing") {
+      list.push("题目提到了 Li Ming，文末未找到独立署名。请核对落款要求及照片下边缘。");
+    }
+    if (kind === "essay" && result.paragraphs === 1) {
       list.push("全文只有 1 段，建议至少分成 3 段：描述、分析、结论。");
     }
     result.longSentences.forEach((sentence) => {
@@ -44,7 +47,7 @@ export function SelfCheck({ text, kind }: { text: string; kind: EssayKind }) {
       list.push(`「${item.word}」出现了 ${item.count} 次，可以换成更准确的形容词或动词。`);
     });
     return list;
-  }, [result]);
+  }, [result, kind, prompt, text]);
 
   const checkedCount = checked.filter(Boolean).length;
 

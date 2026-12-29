@@ -137,6 +137,10 @@ export default function GradePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const topicInputRef = useRef<HTMLInputElement>(null);
+  const recognition = useRef<AbortController | null>(null);
+  const photoDialog = useRef<HTMLDialogElement>(null);
+  const [photoIndex, setPhotoIndex] = useState(0);
+  const [zoomed, setZoomed] = useState(false);
   const recognizeTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -193,7 +197,7 @@ export default function GradePage() {
     const element = recognizeTextareaRef.current;
     if (!element) return;
     element.style.height = "auto";
-    const contentHeight = Math.max(420, Math.ceil(element.scrollHeight / 34) * 34);
+    const contentHeight = Math.max(260, Math.ceil(element.scrollHeight / 34) * 34);
     element.style.height = `${contentHeight}px`;
   }, [text, stage, ocrState]);
 
@@ -204,7 +208,22 @@ export default function GradePage() {
   const safeTarget = nearestTarget(exam, kind, clampTarget(exam, kind, target));
   const options = targetOptions(exam, kind);
   const words = countWords(text);
-  const [minWords, maxWords] = wordRangeFor(kind);
+  const uncertain = text.split("[?]").length - 1;
+  const review = ocrState === "done" ? (ocr?.review ?? []).filter(fragment =>
+    text.includes(fragment) && text.indexOf(fragment) === text.lastIndexOf(fragment)
+  ) : [];
+  const locateUncertain = (fragment = "[?]") => {
+    const field = recognizeTextareaRef.current;
+    if (!field) return;
+    const next = text.indexOf(fragment, field.selectionEnd);
+    const start = next < 0 ? text.indexOf(fragment) : next;
+    if (start < 0) return;
+    field.focus();
+    field.setSelectionRange(start, start + fragment.length);
+    field.scrollIntoView({ block: "center" });
+  };
+  const topicPrompt = isCustom ? customPrompt.trim() : topic?.prompt ?? topicList[0].prompt;
+  const [minWords, maxWords] = wordRangeFor(kind, topicPrompt);
   // 词数偏离建议区间时给出方向性提示：偏少提示还差多少，偏多提示超出多少。
   const wordsOutOfRange = words > 0 && (words < minWords || words > maxWords);
   const wordRangeHint =
@@ -223,7 +242,7 @@ export default function GradePage() {
     topicTitle: isCustom
       ? customTitle.trim() || "自定义题目"
       : topic?.title ?? topicList[0].title,
-    topicPrompt: isCustom ? customPrompt.trim() : topic?.prompt ?? topicList[0].prompt,
+    topicPrompt,
     targetScore: safeTarget,
     level
   };
@@ -327,6 +346,9 @@ export default function GradePage() {
     setError(null);
     setPreparing(true);
     try {
+      if (preparedList.length + selected.length > MAX_PAGES) {
+        throw new Error(`最多上传 ${MAX_PAGES} 页，已选 ${preparedList.length} 页，请减少本次选择。`);
+      }
       const images = await prepareImages(selected);
       const names = selected.map((file) => file.name || "作文照片");
       // 追加到已有页之后，同一篇作文最多 3 页。
@@ -337,7 +359,7 @@ export default function GradePage() {
     } finally {
       setPreparing(false);
     }
-  }, []);
+  }, [preparedList.length]);
 
   const handleFile = useCallback(
     (selected: File) => handleFiles([selected]),
@@ -384,21 +406,33 @@ export default function GradePage() {
   }, [stage, mode, handleFile]);
 
   const runRecognition = async (images: PreparedImage[]) => {
+    if (text.trim() && text !== ocr?.text &&
+        !window.confirm("识别成功后将替换当前文字，包括手动修改。继续识别吗？")) return;
+    recognition.current?.abort();
+    const controller = new AbortController();
+    recognition.current = controller;
+    setStage("recognize");
+    setError(null);
     setOcrState("running");
     setOcrError(null);
     try {
       const result = await apiOcr(
         images.map((item) => item.dataUrl),
-        aiConfig
+        aiConfig,
+        controller.signal
       );
+      if (controller.signal.aborted) return;
       setOcr(result);
       setText(result.text);
       setOcrState("done");
     } catch (err) {
+      if (controller.signal.aborted) return;
       setOcrState("error");
       setOcrError(err instanceof Error ? err.message : "识别失败，请重试。");
     }
   };
+
+  useEffect(() => () => recognition.current?.abort(), []);
 
   const startRecognition = async () => {
     if (!configured) {
@@ -409,12 +443,15 @@ export default function GradePage() {
       setError("请先选择一张作文照片。");
       return;
     }
-    setStage("recognize");
-    setOcr(null);
     await runRecognition(preparedList);
   };
 
   const startGrading = async (content: string) => {
+    if (content.includes("[?]")) {
+      setError("请先对照原图，把 [?] 替换成实际文字。");
+      locateUncertain();
+      return;
+    }
     if (topicExtracting) {
       setError("题目图片还在识别中，请等识别完成后再提交批改。");
       return;
@@ -548,6 +585,8 @@ export default function GradePage() {
   };
 
   const backToCompose = () => {
+    recognition.current?.abort();
+    setOcrState("idle");
     setStage("compose");
     setGradingError(null);
   };
@@ -611,7 +650,7 @@ export default function GradePage() {
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line pb-4">
               <button
                 type="button"
-                onClick={() => setStage("compose")}
+                onClick={backToCompose}
                 className="inline-flex items-center gap-2 text-[13.5px] font-medium text-ink-mute transition-colors hover:text-jade"
               >
                 <ArrowLeft size={14} /> 批改台
@@ -663,7 +702,7 @@ export default function GradePage() {
           )}
 
           {stage === "compose" && (
-            <div className="mt-8 grid gap-10 lg:grid-cols-[1.08fr_0.92fr] lg:gap-12">
+            <div className="mt-8 grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)] lg:gap-12">
               <div>
                 <div className="flex items-center gap-1 border-b border-line" role="group" aria-label="选择输入方式">
                   <ModeTab
@@ -715,7 +754,7 @@ export default function GradePage() {
                     >
                       {prepared ? (
                         <div className="relative w-full">
-                          <div className="flex items-center justify-between gap-3 border-b border-line/70 px-1 pb-3">
+                          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line/70 px-1 pb-3">
                             <div className="flex min-w-0 items-center gap-2 text-left">
                               <ImagePlus size={14} className="shrink-0 text-jade" />
                               <span className="max-w-[240px] truncate text-[14px] font-medium text-ink-soft">
@@ -732,7 +771,7 @@ export default function GradePage() {
                                 <button
                                   type="button"
                                   onClick={() => fileInputRef.current?.click()}
-                                  className="btn-quiet !py-1"
+                                  className="btn-quiet min-h-11 min-w-11 !py-1"
                                 >
                                   加一页
                                 </button>
@@ -740,7 +779,7 @@ export default function GradePage() {
                               <button
                                 type="button"
                                 onClick={resetImage}
-                                className="btn-quiet !py-1"
+                                className="btn-quiet min-h-11 min-w-11 !py-1"
                                 aria-label="移除全部图片"
                               >
                                 <X size={14} />
@@ -767,7 +806,7 @@ export default function GradePage() {
                                     type="button"
                                     onClick={() => removePage(index)}
                                     aria-label={`移除第 ${index + 1} 页`}
-                                    className="shrink-0 p-0.5 text-ink-mute transition-colors hover:text-cinnabar"
+                                    className="grid h-11 w-11 shrink-0 place-items-center text-ink-mute transition-colors hover:text-cinnabar"
                                   >
                                     <X size={12} />
                                   </button>
@@ -776,7 +815,7 @@ export default function GradePage() {
                             ))}
                           </div>
                           <p className="mt-3 text-[13px] text-ink-mute">
-                            已自动压缩至长边 1800px；同一篇作文最多 {MAX_PAGES} 页，会按页顺序识别。
+                            按原图比例处理，长边最多 2400px；同一篇作文最多 {MAX_PAGES} 页，会按页顺序识别。
                           </p>
                         </div>
                       ) : (
@@ -854,7 +893,7 @@ export default function GradePage() {
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-[13.5px] text-ink-mute">
                       <span className="inline-flex items-center gap-1.5">
                         <ScanLine size={13} className="text-jade" />
-                        识别后可以逐字修改，识别错误不会被计入批改
+                        请先核对识别结果，批改以确认后的文字为准
                       </span>
                       <button
                         type="button"
@@ -903,7 +942,7 @@ export default function GradePage() {
                         aria-label="作文文字稿"
                         onChange={(event) => setText(event.target.value)}
                         onKeyDown={(event) => {
-                          if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                          if (!event.nativeEvent.isComposing && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
                             event.preventDefault();
                             handlePrimary();
                           }
@@ -928,7 +967,7 @@ export default function GradePage() {
                         </span>
                       )}
                     </div>
-                    <SelfCheck text={text} kind={kind} />
+                    <SelfCheck text={text} kind={kind} prompt={topicPrompt} />
                   </div>
                 )}
 
@@ -1337,20 +1376,42 @@ export default function GradePage() {
                 </div>
               </div>
 
-              <div className="mt-7 grid gap-8 lg:grid-cols-[0.92fr_1.08fr]">
+              <div className="mt-4 grid grid-cols-1 gap-4 lg:mt-7 lg:gap-8 lg:grid-cols-[0.92fr_1.08fr]">
                 <div className="lg:sticky lg:top-[92px] lg:max-h-[calc(100vh-112px)] lg:overflow-y-auto overscroll-contain lg:pr-1 lg:self-start">
-                  <div className="border border-line bg-white p-2">
+                  <div className="flex gap-2 overflow-x-auto rounded-xl border border-line bg-white p-2 lg:flex-col">
                     {preparedList.map((page, index) => (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        key={`recognize-${index}`}
-                        src={page.dataUrl}
-                        alt={`手写作文原图 第 ${index + 1} 页`}
-                        className="mx-auto mb-1 w-auto max-w-full object-contain"
-                        style={{ maxHeight: preparedList.length > 1 ? 260 : 560 }}
-                      />
+                      <button
+                        key={index}
+                        type="button"
+                        className="relative min-w-0 flex-1 lg:flex-auto"
+                        aria-label={`放大作文第 ${index + 1} 页`}
+                        onClick={() => {
+                          setPhotoIndex(index);
+                          setZoomed(false);
+                          photoDialog.current?.showModal();
+                        }}
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={page.dataUrl} alt="" className="h-32 w-full object-contain lg:h-auto" />
+                        <span className="absolute bottom-1 right-1 rounded-full bg-black/65 px-2 py-1 text-xs text-white">
+                          放大 · {index + 1}
+                        </span>
+                      </button>
                     ))}
                   </div>
+                  <dialog ref={photoDialog} aria-label="作文原图" className="m-auto w-[96vw] max-w-4xl rounded-2xl p-0 backdrop:bg-black/60">
+                    <div className="flex items-center justify-between gap-2 px-4">
+                      <span>第 {photoIndex + 1} 页</span>
+                      <button type="button" className="min-h-12 px-3 text-jade" onClick={() => setZoomed(!zoomed)}>
+                        {zoomed ? "适应宽度" : "放大两倍"}
+                      </button>
+                      <button type="button" className="min-h-12 px-3" onClick={() => photoDialog.current?.close()}>关闭</button>
+                    </div>
+                    <div key={photoIndex} className="max-h-[75dvh] overflow-auto">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={preparedList[photoIndex]?.dataUrl} alt="手写作文" className={zoomed ? "w-[200%] max-w-none" : "w-full"} />
+                    </div>
+                  </dialog>
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[13px] text-ink-mute">
                     <span className="truncate">
                       {preparedList.length > 1
@@ -1359,7 +1420,7 @@ export default function GradePage() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => setStage("compose")}
+                      onClick={backToCompose}
                       className="inline-flex items-center gap-1 font-medium text-ink-mute hover:text-jade"
                     >
                       <RefreshCw size={11} /> 更换照片
@@ -1377,18 +1438,35 @@ export default function GradePage() {
                           <span
                             className={cn(
                               "chip !py-0.5 !text-[13px]",
-                              ocr.confidence >= 0.85
+                              ocr.confidence !== null && ocr.confidence >= 0.85 && !uncertain && !review.length
                                 ? "border-jade/25 bg-jade/[0.06] !text-jade"
                                 : "border-gold/40 bg-gold/[0.06] !text-gold"
                             )}
                           >
-                            可信度 {Math.round(ocr.confidence * 100)}%
+                            {ocr.confidence === null ? "请核对" : `模型自评 ${Math.round(ocr.confidence * 100)}%`}
                           </span>
                         )}
                       </div>
                       <span className="text-[13px] text-ink-mute">可自由修改</span>
                     </div>
 
+                    {review.length > 0 && (
+                      <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+                        <span className="text-ink-mute">点选核对笔迹</span>
+                        {review.map(fragment => (
+                          <button key={fragment} type="button" onClick={() => locateUncertain(fragment)}
+                            className="min-h-11 max-w-full break-words rounded-lg border border-gold/40 bg-gold/5 px-3 text-left">
+                            {fragment}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {uncertain > 0 && ocrState !== "running" && (
+                      <button type="button" onClick={() => locateUncertain()}
+                        className="mt-2 min-h-12 w-full rounded-lg border border-gold/40 bg-gold/5 px-3 text-sm font-medium text-ink">
+                        还有 {uncertain} 处 [?] 待核对 · 定位下一处
+                      </button>
+                    )}
                     {ocrState === "running" ? (
                       <div className="relative min-h-[420px] py-4">
                         <div className="space-y-3">
@@ -1409,15 +1487,16 @@ export default function GradePage() {
                     ) : (
                       <textarea
                         ref={recognizeTextareaRef}
+                        aria-label="核对作文正文"
                         value={text}
                         onChange={(event) => setText(event.target.value)}
                         onKeyDown={(event) => {
-                          if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                          if (!event.nativeEvent.isComposing && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
                             event.preventDefault();
                             void startGrading(text);
                           }
                         }}
-                        className="ruled mt-3 min-h-[420px] w-full resize-none overflow-hidden border-0 bg-transparent p-0 font-serif text-[16.5px] leading-[34px] text-ink outline-none"
+                        className="ruled mt-3 min-h-[260px] max-h-[46dvh] w-full resize-none overflow-y-auto lg:max-h-none lg:min-h-[420px] border-0 bg-transparent p-0 font-serif text-[16.5px] leading-[34px] text-ink outline-none"
                         spellCheck={false}
                         placeholder="识别结果会出现在这里。如果识别失败，也可以直接手动输入作文内容。"
                       />
@@ -1433,7 +1512,7 @@ export default function GradePage() {
                           type="button"
                           onClick={retryRecognition}
                           disabled={ocrState === "running"}
-                          className="inline-flex items-center gap-1 font-medium text-ink-mute hover:text-jade disabled:opacity-40"
+                          className="inline-flex min-h-11 items-center gap-1 font-medium text-ink-mute hover:text-jade disabled:opacity-40"
                         >
                           <RefreshCw size={11} /> 重新识别
                         </button>
@@ -1441,14 +1520,14 @@ export default function GradePage() {
                     </div>
                   </div>
 
-                  {ocrState === "done" && ocr && ocr.confidence < 0.85 && (
+                  {ocrState === "done" && ocr && ocr.confidence !== null && ocr.confidence < 0.85 && (
                     <p className="mt-2 flex items-start gap-1.5 text-[13px] leading-6 text-gold">
                       <Info size={13} className="mt-0.5 shrink-0" />
                       识别可信度较低，请重点核对数字、专有名词、拼写与标点再开始批改。
                     </p>
                   )}
 
-                  <SelfCheck text={text} kind={kind} />
+                  <SelfCheck text={text} kind={kind} prompt={topicPrompt} />
 
                   {ocr?.warnings && ocr.warnings.length > 0 && (
                     <div className="mt-4 border border-gold/40 bg-gold/[0.05] px-3.5 py-3">
@@ -1503,13 +1582,13 @@ export default function GradePage() {
                     <button
                       type="button"
                       onClick={() => void startGrading(text)}
-                      disabled={text.trim().length < 40 || ocrState === "running"}
+                      disabled={text.trim().length < 40 || ocrState === "running" || uncertain > 0}
                       aria-keyshortcuts="Control+Enter Meta+Enter"
                       title="Ctrl / ⌘ + Enter"
                       className="btn btn-primary w-full justify-between !px-5 !py-4 text-[15.5px]"
                     >
                       <span className="flex items-center gap-2.5">
-                        <Check size={18} /> 确认文字，开始批改
+                        <Check size={18} /> {uncertain ? "请先核对疑字" : "确认文字，开始批改"}
                       </span>
                       <ArrowRight size={18} />
                     </button>
