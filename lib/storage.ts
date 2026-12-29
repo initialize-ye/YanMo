@@ -1,6 +1,7 @@
 "use client";
 
 import type { AiConfig, EssayKind, ExamId, GradeResult, LevelId, UserProfile } from "./types";
+import { validateArchive } from "./archive";
 import { DEFAULT_PROFILE } from "./constants";
 
 // 本文件只保存“设备本地”的偏好：AI 配置（含用户的 Key）、简洁模式、批改草稿。
@@ -165,5 +166,6 @@ export function parseImportFile(raw: string): ParsedImport {
     }
   }
 
+  if (data && typeof data === "object" && "archiveVersion" in data) validateArchive(data);
   return { reports: valid, profile, totalInFile: fileReports.length, invalidCount };
 }

@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   clearReports,
+  exportArchive,
+  saveProfile,
   createSession,
   createUser,
   deleteReport,
@@ -17,6 +19,8 @@ import {
   mergeReports,
   upsertReport
 } from "../lib/server/store";
+import { parseImportFile } from "../lib/storage";
+import { fetchArchive } from "../lib/user-data";
 import type { GradeResult } from "../lib/types";
 
 function useTempDataDir(t: { after: (fn: () => void) => void }): string {
@@ -175,4 +179,59 @@ test("store：数据目录落在 .next 内时拒绝访问", async (t) => {
   process.env.YANMO_DATA_DIR = path.join(dir, ".next", "standalone", "data");
 
   await assert.rejects(() => listReportSummaries("u1"), /YANMO_DATA_DIR/);
+});
+
+test("备份：零篇报告也能恢复个人设置，旧格式可读", async (t) => {
+  useTempDataDir(t);
+  const empty = await exportArchive("new");
+  assert.equal(empty.reportCount, 0);
+  await saveProfile("u1", { ...empty.profile, targetScore: 12 });
+  const archive = await exportArchive("u1");
+  const parsed = parseImportFile(JSON.stringify(archive));
+  assert.equal(parsed.profile?.targetScore, 12);
+  assert.equal(parsed.reports.length, 0);
+  assert.equal(parseImportFile(JSON.stringify([makeReport()])).reports.length, 1);
+  assert.equal(parseImportFile(JSON.stringify({ reports: [makeReport()] })).reports.length, 1);
+});
+
+test("备份：跨账号恢复保留正文，拒绝缺项、损坏设置和重复编号", async (t) => {
+  useTempDataDir(t);
+  await upsertReport("u1", makeReport());
+  const archive = await exportArchive("u1");
+  const parsed = parseImportFile(JSON.stringify(archive));
+  await mergeReports("u2", parsed.reports);
+  assert.deepEqual((await exportArchive("u2")).reports, archive.reports);
+  for (const change of [
+    { reports: [] }, { profile: { exam: "english1" } },
+    { reportCount: 2, reports: [...archive.reports, ...archive.reports] }
+  ]) assert.throws(() => parseImportFile(JSON.stringify({ ...archive, ...change })), /备份不完整/);
+});
+
+test("备份：正文编号不符、缺失或索引异常时不生成残缺备份", async (t) => {
+  const dir = useTempDataDir(t);
+  await upsertReport("u1", makeReport());
+  const folder = path.join(dir, "reports", "u1");
+  const file = path.join(folder, fs.readdirSync(folder).find(name => name !== "index.json")!);
+  fs.writeFileSync(file, JSON.stringify(makeReport({ id: "other" })));
+  await assert.rejects(exportArchive("u1"), /编号不匹配/);
+  fs.unlinkSync(file);
+  await assert.rejects(exportArchive("u1"), /缺失/);
+  fs.writeFileSync(path.join(folder, "index.json"), "{}");
+  await assert.rejects(exportArchive("u1"), /索引异常/);
+});
+
+test("备份：个人设置损坏时不使用过期副本", async (t) => {
+  const dir = useTempDataDir(t);
+  const { profile } = await exportArchive("u1");
+  await saveProfile("u1", profile);
+  await saveProfile("u1", { ...profile, targetScore: 12 });
+  fs.writeFileSync(path.join(dir, "profiles", "u1.json"), "{");
+  await assert.rejects(exportArchive("u1"), /无法读取/);
+});
+
+test("备份：服务器 503 或响应残缺时客户端拒绝下载", async (t) => {
+  const mock = t.mock.method(globalThis, "fetch", async () => new Response("{}", { status: 503 }));
+  await assert.rejects(fetchArchive(), /503/);
+  mock.mock.mockImplementation(async () => Response.json({ reports: [] }));
+  await assert.rejects(fetchArchive(), /版本无效/);
 });

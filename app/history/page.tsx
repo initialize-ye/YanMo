@@ -23,8 +23,7 @@ import { parseImportFile, type ParsedImport } from "@/lib/storage";
 import {
   ApiError,
   fetchReports,
-  fetchProfile,
-  fetchReportsFull,
+  fetchArchive,
   importReports,
   saveProfileToServer
 } from "@/lib/user-data";
@@ -45,6 +44,7 @@ export default function HistoryPage() {
   const [loading, setLoading] = useState(true);
   const [preview, setPreview] = useState<ParsedImport | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [withProfile, setWithProfile] = useState(true);
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState<"time" | "score">("time");
@@ -119,14 +119,11 @@ export default function HistoryPage() {
   };
 
   const exportArchive = async () => {
+    if (exporting) return;
+    setExporting(true);
     try {
-      const [profile, fullReports] = await Promise.all([fetchProfile(), fetchReportsFull()]);
-      const payload = {
-        exportedAt: new Date().toISOString(),
-        profile: profile ?? undefined,
-        reports: fullReports
-      };
-      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      const payload = await fetchArchive();
+      const blob = new Blob([JSON.stringify(payload)], {
         type: "application/json;charset=utf-8"
       });
       const url = URL.createObjectURL(blob);
@@ -134,14 +131,16 @@ export default function HistoryPage() {
       anchor.href = url;
       anchor.download = `yanmo-archive-${new Date().toISOString().slice(0, 10)}.json`;
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast.success(
-        fullReports.length
-          ? `已导出 ${fullReports.length} 篇报告和个人设置，不包含 API Key。`
+        payload.reportCount
+          ? `已导出 ${payload.reportCount} 篇报告和个人设置，不包含 API Key。`
           : "已导出个人设置（当前没有报告），不包含 API Key。"
       );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "导出失败，请稍后重试。");
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -156,7 +155,7 @@ export default function HistoryPage() {
       try {
         const raw = await file.text();
         const result = parseImportFile(raw);
-        if (!result.totalInFile) {
+        if (!result.totalInFile && !result.profile) {
           setImportError("文件里没有报告记录。");
           return;
         }
@@ -193,19 +192,28 @@ export default function HistoryPage() {
     if (!preview) return;
     setPreview(null);
     setImportError(null);
+    let saved = 0;
     try {
-      const { added, dropped, droppedExisting, invalid } = await importReports(preview.reports);
+      const { added, dropped, droppedExisting, invalid } = preview.reports.length
+        ? await importReports(preview.reports)
+        : { added: 0, dropped: 0, droppedExisting: 0, invalid: 0 };
+      saved = added;
       if (preview.profile && withProfile) await saveProfileToServer(preview.profile);
       // 导入后立刻重新拉取，列表、统计和趋势图一起刷新。
       await refreshReports();
-      const notes = [`已导入 ${added} 篇报告`];
+      const notes = preview.reports.length ? [`已导入 ${added} 篇报告`] : [];
       if (preview.profile && withProfile) notes.push("已更新个人设置");
       if (invalid > 0) notes.push(`${invalid} 条记录格式无效，已忽略`);
       if (dropped > 0) notes.push(`${dropped} 篇导入记录超出 ${MAX_REPORTS} 篇上限，未写入`);
       if (droppedExisting > 0) notes.push(`最早的 ${droppedExisting} 篇记录被挤出上限`);
       toast.success(`${notes.join("；")}。`);
     } catch (error) {
-      setImportError(error instanceof Error ? error.message : "导入失败，请稍后重试。");
+      if (saved) {
+        await refreshReports();
+        setImportError(`已导入 ${saved} 篇报告，但个人设置保存失败。请重新导入备份，已有报告会跳过。`);
+      } else {
+        setImportError(error instanceof Error ? error.message : "导入失败，请稍后重试。");
+      }
     }
   };
 
@@ -356,9 +364,11 @@ export default function HistoryPage() {
             <button
               type="button"
               onClick={exportArchive}
+              disabled={exporting}
+              aria-busy={exporting}
               className="btn btn-ghost !px-4 !py-2.5 text-[14.5px]"
             >
-              <Download size={15} /> 导出
+              <Download size={15} /> {exporting ? "正在核对…" : "导出"}
             </button>
             <Link href="/grade" className="btn btn-primary !px-4 !py-2.5 text-[14.5px]">
               批改新作文 <ArrowUpRight size={15} />
@@ -411,7 +421,7 @@ export default function HistoryPage() {
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <button type="button" onClick={confirmImport} className="btn btn-primary !px-4 !py-2 text-[14px]">
+                <button type="button" onClick={confirmImport} disabled={!preview.reports.length && !withProfile} className="btn btn-primary !px-4 !py-2 text-[14px]">
                   确认导入
                 </button>
                 <button
@@ -432,13 +442,13 @@ export default function HistoryPage() {
                   className="mt-1 h-4 w-4 shrink-0 accent-jade"
                 />
                 <span>
-                  同时导入个人设置（{examLabel(preview.profile.exam)} · 目标 {preview.profile.targetScore} 分）。
+                  {preview.reports.length ? "同时导入" : "导入"}个人设置（{examLabel(preview.profile.exam)} · 目标 {preview.profile.targetScore} 分）。
                   勾选后会覆盖账号当前的个人设置。
                 </span>
               </label>
             )}
             <p className="mt-3 text-[13px] leading-5 text-ink-mute">
-              合并规则：按报告 id 去重，账号里已有的记录不会被修改或删除。
+              按报告编号去重，重复报告不覆盖。合并后只保留最新 {MAX_REPORTS} 篇，超出时会删除最早的报告，建议先导出备份。
             </p>
           </div>
         )}
@@ -662,7 +672,7 @@ export default function HistoryPage() {
                 <span className="text-[13px] text-ink-mute">基于已保存的报告</span>
               </div>
               <div className="mt-4">
-                <div className="grid gap-6 lg:grid-cols-[1.45fr_1fr]">
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
               <section className="rounded-2xl border border-line bg-white p-5 sm:p-6">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
@@ -675,7 +685,7 @@ export default function HistoryPage() {
                   </div>
                   <span className="text-[13px] text-ink-mute">
                     {rangedReports.length
-                      ? `首篇 ${formatDate(rangedReports[rangedReports.length - 1].createdAt)} · 最近 ${formatDate(rangedReports[0].createdAt)}`
+                      ? `首篇 ${formatDate(rangedReports[Math.min(rangedReports.length, 12) - 1].createdAt)} · 最近 ${formatDate(rangedReports[0].createdAt)}`
                       : "该范围内暂无记录"}
                   </span>
                 </div>
@@ -780,6 +790,8 @@ export default function HistoryPage() {
               <button
                 type="button"
                 onClick={exportArchive}
+              disabled={exporting}
+              aria-busy={exporting}
                 className="font-medium text-ink-mute underline decoration-line underline-offset-4 hover:text-jade"
               >
                 导出备份
@@ -876,7 +888,7 @@ function TrendChart({ points }: { points: TrendPoint[] }) {
 
   return (
     <div className="mt-4">
-      <div className="overflow-x-auto">
+      <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="得分率趋势，可横向滚动">
         <svg
           viewBox={`0 0 ${width} ${height}`}
           className="w-full min-w-[560px]"

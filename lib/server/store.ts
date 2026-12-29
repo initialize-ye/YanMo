@@ -5,7 +5,9 @@ import { promisify } from "node:util";
 import type { GradeResult, ReportSummary, UserProfile } from "../types";
 import { DEFAULT_PROFILE, MAX_REPORTS } from "../constants";
 import { resolveDataDir } from "../data-dir";
-import { toReportSummary } from "./report";
+import { isArchiveProfile, type Archive } from "../archive";
+import { AppError } from "./errors";
+import { parseReport, toReportSummary } from "./report";
 
 const scryptAsync = promisify(scrypt);
 
@@ -478,12 +480,52 @@ export async function listReportSummaries(userId: string): Promise<ReportSummary
   return readIndex(userId);
 }
 
-/** 完整报告（导出用）：按索引逐篇读取。 */
+// 备份不能自动回退到旧版 .bak，否则会把过期数据当作最新档案。
+async function archiveJson(file: string, fallback?: unknown): Promise<unknown> {
+  try {
+    return JSON.parse(await fs.promises.readFile(file, "utf8"));
+  } catch (error) {
+    if (isNotFound(error) && fallback !== undefined && !fs.existsSync(file + ".bak")) return fallback;
+    throw new AppError(409, "ARCHIVE_READ", "档案文件缺失或无法读取，请检查数据目录后重试。");
+  }
+}
+
 export async function listReports(userId: string): Promise<GradeResult[]> {
   await ensureMigrated(userId);
-  const index = await readIndex(userId);
-  const reports = await Promise.all(index.map((item) => readReportFile(userId, item.id)));
-  return reports.filter((item): item is GradeResult => Boolean(item));
+  return serialize(`reports:${userId}`, async () => {
+    const dir = userReportsDir(userId);
+    const index = await archiveJson(reportIndexFile(userId), []);
+    if (!Array.isArray(index) || index.length > MAX_REPORTS ||
+        index.some(item => typeof item?.id !== "string" || !item.id) ||
+        new Set(index.map(item => item.id)).size !== index.length ||
+        fs.existsSync(legacyReportsFile(userId))) {
+      throw new AppError(409, "ARCHIVE_INDEX", "档案索引异常，请检查数据后重试。");
+    }
+    if (!index.length && fs.existsSync(dir) && !fs.existsSync(reportIndexFile(userId)) &&
+        (await fs.promises.readdir(dir)).length) {
+      throw new AppError(409, "ARCHIVE_INDEX", "档案索引缺失，无法确认报告数量。");
+    }
+    return Promise.all(index.map(async ({ id }) => {
+      const report = parseReport(await archiveJson(reportFile(userId, id)));
+      if (!report || report.id !== id) {
+        throw new AppError(409, "ARCHIVE_REPORT", "存在损坏或编号不匹配的报告，请检查后重试。");
+      }
+      return report;
+    }));
+  });
+}
+
+export async function exportArchive(userId: string): Promise<Archive> {
+  const reports = await listReports(userId);
+  const settings = await archiveJson(profileFile(userId), DEFAULT_PROFILE);
+  if (!isArchiveProfile(settings)) {
+    throw new AppError(409, "ARCHIVE_PROFILE", "个人设置不完整，请在设置页重新保存后再导出。");
+  }
+  const { exam, level, targetScore, examDate } = settings;
+  return {
+    archiveVersion: 1, exportedAt: new Date().toISOString(), reportCount: reports.length,
+    profile: { exam, level, targetScore, examDate }, reports
+  };
 }
 
 export async function getReport(userId: string, id: string): Promise<GradeResult | null> {

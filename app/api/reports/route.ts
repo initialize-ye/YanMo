@@ -3,6 +3,7 @@ import { requireUser } from "@/lib/server/auth";
 import { parseReport } from "@/lib/server/report";
 import {
   clearReports,
+  exportArchive,
   deleteReport,
   listReportSummaries,
   listReports,
@@ -16,6 +17,9 @@ export async function GET(request: Request) {
   try {
     const user = await requireUser(request);
     const view = new URL(request.url).searchParams.get("view");
+    if (view === "archive") {
+      return Response.json(await exportArchive(user.id), { headers: { "Cache-Control": "private, no-store" } });
+    }
     if (view === "full") {
       return Response.json({ reports: await listReports(user.id) });
     }

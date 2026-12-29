@@ -1,5 +1,6 @@
 "use client";
 
+import { validateArchive } from "./archive";
 import type { GradeResult, PublicUser, ReportPatch, ReportSummary, UserProfile } from "./types";
 
 export class ApiError extends Error {
@@ -80,9 +81,8 @@ export async function fetchReports(view: ReportView = "summary"): Promise<Report
   return data.reports ?? [];
 }
 
-export async function fetchReportsFull(): Promise<GradeResult[]> {
-  const data = await request<{ reports: GradeResult[] }>("/api/reports?view=full");
-  return data.reports ?? [];
+export async function fetchArchive() {
+  return validateArchive(await request<unknown>("/api/reports?view=archive"));
 }
 
 export async function patchReport(id: string, patch: ReportPatch): Promise<ReportSummary> {
