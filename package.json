@@ -14,7 +14,7 @@
     "prepare:standalone": "node scripts/prepare-standalone.mjs",
     "lint": "next lint",
     "reset-password": "node scripts/reset-password.mjs",
-    "test:unit": "node --import tsx --test tests/"
+    "test:unit": "node --import tsx --test tests/*.test.ts"
   },
   "engines": {
     "node": ">=18.17.0"
